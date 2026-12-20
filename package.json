@@ -1,0 +1,14 @@
+{
+  "name": "aegis-meta-worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-cost Riot Match-V5 + Timeline aggregator publishing daily meta-builds.json to GitHub Pages for Aegis Overlay.",
+  "scripts": {
+    "collect": "node src/collector.mjs",
+    "test": "node --test src/aggregator.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

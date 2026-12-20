@@ -1,0 +1,108 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  compileMetaFeed,
+  createEmptyState,
+  extractTimelineData,
+  mergeMatchIntoState,
+  wilsonLowerBound,
+} from "./aggregator.mjs";
+
+const LEGENDARY = new Set([3153, 3124, 6672, 3302, 3091]);
+
+function makeMatch(matchId, gameVersion, win) {
+  return {
+    metadata: { matchId },
+    info: {
+      gameVersion,
+      participants: [
+        {
+          participantId: 1,
+          championId: 11,
+          teamPosition: "JUNGLE",
+          win,
+          perks: {
+            styles: [
+              {
+                style: 8000,
+                selections: [{ perk: 8008 }, { perk: 9111 }, { perk: 9104 }, { perk: 8014 }],
+              },
+              {
+                style: 8300,
+                selections: [{ perk: 8304 }, { perk: 8347 }],
+              },
+            ],
+            statPerks: { offense: 5005, flex: 5008, defense: 5001 },
+          },
+        },
+      ],
+    },
+  };
+}
+
+function makeTimeline(coreOrder) {
+  return {
+    info: {
+      frames: [
+        {
+          events: [
+            { type: "ITEM_PURCHASED", participantId: 1, itemId: 1102, timestamp: 15000 },
+            { type: "ITEM_PURCHASED", participantId: 1, itemId: 2003, timestamp: 16000 },
+            { type: "ITEM_PURCHASED", participantId: 1, itemId: coreOrder[0], timestamp: 480000 },
+            { type: "ITEM_PURCHASED", participantId: 1, itemId: 3006, timestamp: 560000 },
+            { type: "ITEM_PURCHASED", participantId: 1, itemId: coreOrder[1], timestamp: 820000 },
+            { type: "ITEM_PURCHASED", participantId: 1, itemId: coreOrder[2], timestamp: 1100000 },
+            { type: "SKILL_LEVEL_UP", participantId: 1, skillSlot: 1 },
+            { type: "SKILL_LEVEL_UP", participantId: 1, skillSlot: 2 },
+            { type: "SKILL_LEVEL_UP", participantId: 1, skillSlot: 3 },
+            { type: "SKILL_LEVEL_UP", participantId: 1, skillSlot: 1 },
+            { type: "SKILL_LEVEL_UP", participantId: 1, skillSlot: 1 },
+            { type: "SKILL_LEVEL_UP", participantId: 1, skillSlot: 4 },
+            { type: "SKILL_LEVEL_UP", participantId: 1, skillSlot: 1 },
+            { type: "SKILL_LEVEL_UP", participantId: 1, skillSlot: 3 },
+            { type: "SKILL_LEVEL_UP", participantId: 1, skillSlot: 1 },
+            { type: "SKILL_LEVEL_UP", participantId: 1, skillSlot: 3 },
+            { type: "SKILL_LEVEL_UP", participantId: 1, skillSlot: 4 },
+            { type: "SKILL_LEVEL_UP", participantId: 1, skillSlot: 3 },
+            { type: "SKILL_LEVEL_UP", participantId: 1, skillSlot: 3 },
+          ],
+        },
+      ],
+    },
+  };
+}
+
+test("extracts chronological ITEM_PURCHASED order and skill priority", () => {
+  const { itemsByPid, skillsByPid } = extractTimelineData(
+    makeTimeline([3153, 3124, 6672]),
+    LEGENDARY
+  );
+  const yiItems = itemsByPid.get(1);
+  assert.deepEqual(yiItems.starter, [1102, 2003]);
+  assert.deepEqual(yiItems.boots, [3006]);
+  assert.deepEqual(yiItems.legendaries, [3153, 3124, 6672]);
+  assert.equal(skillsByPid.get(1).length, 13);
+});
+
+test("wilson lower bound protects against 1-game flukes", () => {
+  assert.ok(wilsonLowerBound(18, 25) > wilsonLowerBound(1, 1));
+});
+
+test("merges incrementally on same patch and resets cleanly on new patch", () => {
+  let state = createEmptyState("16.24");
+  state = mergeMatchIntoState(state, makeMatch("EUW1_1", "16.24.1", true), makeTimeline([3153, 3124, 6672]), "16.24", LEGENDARY);
+  state = mergeMatchIntoState(state, makeMatch("EUW1_2", "16.24.1", false), makeTimeline([3153, 3124, 6672]), "16.24", LEGENDARY);
+  assert.equal(state.totalMatches, 2);
+
+  const feed = compileMetaFeed(state, "16.24.1");
+  assert.equal(feed.schemaVersion, 1);
+  assert.equal(feed.patch, "16.24");
+  assert.equal(feed.builds["11:JUNGLE"].totalGames, 2);
+  assert.deepEqual(feed.builds["11:JUNGLE"].mostPopularItems.coreItems, [3153, 3124, 6672]);
+  assert.equal(feed.builds["11:JUNGLE"].mostPopularRunes.selectedPerkIds.length, 9);
+
+  // New patch resets automatically
+  state = mergeMatchIntoState(state, makeMatch("EUW1_3", "16.25.1", true), makeTimeline([3153, 3124, 3302]), "16.25", LEGENDARY);
+  assert.equal(state.totalMatches, 1);
+  assert.equal(state.patch, "16.25");
+});
