@@ -60,22 +60,86 @@ export function extractParticipantRunes(participant) {
 }
 
 export function computeSkillPriority(order) {
-  const ranked = ["Q", "W", "E"].map((skill) => {
-    let count = 0;
-    let maxedAt = Number.MAX_SAFE_INTEGER;
-    for (let i = 0; i < order.length; i++) {
-      if (order[i] === skill) {
-        count++;
-        if (count === 5) {
-          maxedAt = i;
-          break;
-        }
+  const counts = { Q: 0, W: 0, E: 0 };
+  const maxedAt = {
+    Q: Number.MAX_SAFE_INTEGER,
+    W: Number.MAX_SAFE_INTEGER,
+    E: Number.MAX_SAFE_INTEGER,
+  };
+  for (let i = 0; i < order.length; i++) {
+    const s = order[i];
+    if (s === "Q" || s === "W" || s === "E") {
+      counts[s] += 1;
+      if (counts[s] === 5 && maxedAt[s] === Number.MAX_SAFE_INTEGER) {
+        maxedAt[s] = i;
       }
     }
-    return { skill, maxedAt };
+  }
+  const ranked = ["Q", "W", "E"].sort((a, b) => {
+    if (maxedAt[a] !== maxedAt[b]) return maxedAt[a] - maxedAt[b];
+    return counts[b] - counts[a];
   });
-  ranked.sort((a, b) => a.maxedAt - b.maxedAt);
-  return `R > ${ranked[0].skill} > ${ranked[1].skill} > ${ranked[2].skill}`;
+  return `R > ${ranked[0]} > ${ranked[1]} > ${ranked[2]}`;
+}
+
+export function padSkillOrderTo18(order, priority) {
+  const result = Array.isArray(order) ? order.slice(0, 18) : [];
+  const counts = { Q: 0, W: 0, E: 0, R: 0 };
+  for (const s of result) {
+    if (counts[s] !== undefined) counts[s] += 1;
+  }
+  const parsed = String(priority || "R > Q > E > W")
+    .split(">")
+    .map((x) => x.trim().toUpperCase())
+    .filter((x) => x === "Q" || x === "W" || x === "E");
+  const prioList = parsed.length === 3 ? parsed : ["Q", "E", "W"];
+
+  while (result.length < 18) {
+    const lvl = result.length + 1;
+    if ((lvl === 6 || lvl === 11 || lvl === 16) && counts.R < 3) {
+      result.push("R");
+      counts.R += 1;
+      continue;
+    }
+    const maxR = lvl >= 16 ? 3 : lvl >= 11 ? 2 : lvl >= 6 ? 1 : 0;
+    if (counts.R < maxR) {
+      result.push("R");
+      counts.R += 1;
+      continue;
+    }
+    let picked = null;
+    for (const s of prioList) {
+      if (counts[s] < 5) {
+        picked = s;
+        break;
+      }
+    }
+    if (!picked) picked = prioList[2];
+    result.push(picked);
+    counts[picked] = (counts[picked] || 0) + 1;
+  }
+  return result;
+}
+
+function ensureSlotStats(bucket) {
+  if (!bucket.slotStats) {
+    bucket.slotStats = {
+      starters: {},
+      boots: {},
+      slot1: {},
+      corePairs: {},
+      slot3Plus: {},
+      allLegendaries: {},
+    };
+  }
+  return bucket.slotStats;
+}
+
+function bumpCounter(map, key, payload, win) {
+  const cur = map[key] || { ...payload, games: 0, wins: 0 };
+  cur.games += 1;
+  if (win) cur.wins += 1;
+  map[key] = cur;
 }
 
 /**
@@ -188,10 +252,26 @@ export function mergeMatchIntoState(state, matchJson, timelineJson, currentPatch
     const bKey = `${championId}:${rawRole}`;
     let bucket = state.buckets[bKey];
     if (!bucket) {
-      bucket = { championId, role: rawRole, totalGames: 0, runes: {}, items: {}, skills: {} };
+      bucket = {
+        championId,
+        role: rawRole,
+        totalGames: 0,
+        runes: {},
+        items: {},
+        skills: {},
+        slotStats: {
+          starters: {},
+          boots: {},
+          slot1: {},
+          corePairs: {},
+          slot3Plus: {},
+          allLegendaries: {},
+        },
+      };
       state.buckets[bKey] = bucket;
     }
     bucket.totalGames += 1;
+    const ss = ensureSlotStats(bucket);
 
     // 1. Runes
     const runes = extractParticipantRunes(p);
@@ -203,7 +283,7 @@ export function mergeMatchIntoState(state, matchJson, timelineJson, currentPatch
       bucket.runes[rKey] = cur;
     }
 
-    // 2. Items (exact chronological purchase order from timeline)
+    // 2. Items (exact chronological purchase order + per-slot aggregation)
     const tlItems = itemsByPid.get(pid);
     if (tlItems && tlItems.legendaries.length > 0) {
       const coreItems = tlItems.legendaries.slice(0, 3);
@@ -222,15 +302,35 @@ export function mergeMatchIntoState(state, matchJson, timelineJson, currentPatch
       cur.games += 1;
       if (win) cur.wins += 1;
       bucket.items[iKey] = cur;
+
+      // Per-slot counters (matches Lolalytics / DPM.LOL / U.GG aggregation)
+      bumpCounter(ss.starters, starterItems.join(","), { items: starterItems }, win);
+      for (const bId of boots.slice(0, 1)) {
+        bumpCounter(ss.boots, String(bId), { id: bId }, win);
+      }
+      if (tlItems.legendaries[0]) {
+        bumpCounter(ss.slot1, String(tlItems.legendaries[0]), { id: tlItems.legendaries[0] }, win);
+      }
+      if (tlItems.legendaries.length >= 2) {
+        const pair = [tlItems.legendaries[0], tlItems.legendaries[1]];
+        bumpCounter(ss.corePairs, pair.join(","), { items: pair }, win);
+      }
+      for (const id of tlItems.legendaries.slice(2, 4)) {
+        bumpCounter(ss.slot3Plus, String(id), { id }, win);
+      }
+      for (const id of tlItems.legendaries) {
+        bumpCounter(ss.allLegendaries, String(id), { id }, win);
+      }
     }
 
-    // 3. Skill order (exact Level 1-18 timeline sequence)
+    // 3. Skill order (require >= 13 levels so early FF games never skew max priority)
     const order = skillsByPid.get(pid);
-    if (order && order.length >= 10) {
+    if (order && order.length >= 13) {
       const priority = computeSkillPriority(order);
       const cur = bucket.skills[priority] || { priority, order, games: 0, wins: 0 };
       cur.games += 1;
       if (win) cur.wins += 1;
+      if (order.length > cur.order.length) cur.order = order;
       bucket.skills[priority] = cur;
     }
   }
@@ -272,6 +372,97 @@ function withRates(entry, totalGames) {
   };
 }
 
+function compileSlotItems(bucket, mode) {
+  const ss = bucket.slotStats;
+  if (!ss) return null;
+  const sortFn =
+    mode === "highestWinrate"
+      ? (a, b) => wilsonLowerBound(b.wins, b.games) - wilsonLowerBound(a.wins, a.games) || b.games - a.games
+      : (a, b) => b.games - a.games || wilsonLowerBound(b.wins, b.games) - wilsonLowerBound(a.wins, a.games);
+
+  const startersSorted = Object.values(ss.starters || {}).sort((a, b) => b.games - a.games);
+  const bootsSorted = Object.values(ss.boots || {}).sort(sortFn);
+  const slot1Sorted = Object.values(ss.slot1 || {}).sort(sortFn);
+  const pairsSorted = Object.values(ss.corePairs || {}).sort(sortFn);
+  const slot3Sorted = Object.values(ss.slot3Plus || {}).sort(sortFn);
+  const allSorted = Object.values(ss.allLegendaries || {}).sort((a, b) => b.games - a.games);
+
+  if (pairsSorted.length === 0 && slot1Sorted.length === 0) return null;
+
+  const total = Math.max(1, bucket.totalGames);
+  const starterItems =
+    startersSorted[0]?.items || ROLE_DEFAULT_STARTER[bucket.role] || [1055, 2003, 3340];
+
+  const boots = [];
+  if (bootsSorted[0]) boots.push(bootsSorted[0].id);
+  if (bootsSorted[1] && bootsSorted[1].games >= total * 0.15) {
+    boots.push(bootsSorted[1].id);
+  }
+
+  let core2 = [];
+  let coreGames = 0;
+  let coreWins = 0;
+  if (pairsSorted[0]) {
+    core2 = [...pairsSorted[0].items];
+    coreGames = pairsSorted[0].games;
+    coreWins = pairsSorted[0].wins;
+  } else if (slot1Sorted[0]) {
+    core2 = [slot1Sorted[0].id];
+    coreGames = slot1Sorted[0].games;
+    coreWins = slot1Sorted[0].wins;
+    const second = allSorted.find((x) => x.id !== core2[0]);
+    if (second) core2.push(second.id);
+  }
+
+  const popularItems = [];
+  for (const entry of slot3Sorted) {
+    if (!core2.includes(entry.id) && !popularItems.includes(entry.id)) {
+      popularItems.push(entry.id);
+      if (popularItems.length >= 4) break;
+    }
+  }
+  if (popularItems.length < 3) {
+    for (const entry of allSorted) {
+      if (!core2.includes(entry.id) && !popularItems.includes(entry.id)) {
+        popularItems.push(entry.id);
+        if (popularItems.length >= 4) break;
+      }
+    }
+  }
+
+  const coreItems = [...core2];
+  if (popularItems[0] && !coreItems.includes(popularItems[0])) {
+    coreItems.push(popularItems[0]);
+  }
+
+  const situationalItems = [];
+  for (const entry of allSorted) {
+    if (!core2.includes(entry.id) && !popularItems.includes(entry.id)) {
+      situationalItems.push(entry.id);
+      if (situationalItems.length >= 14) break;
+    }
+  }
+
+  return {
+    starterItems,
+    boots,
+    coreItems,
+    popularItems,
+    situationalItems,
+    games: coreGames,
+    wins: coreWins,
+    winrate: round1((coreWins / Math.max(1, coreGames)) * 100),
+    pickrate: round1((coreGames / total) * 100),
+  };
+}
+
+function withPaddedSkillRates(entry, totalGames) {
+  const res = withRates(entry, totalGames);
+  if (!res) return null;
+  res.order = padSkillOrderTo18(res.order, res.priority);
+  return res;
+}
+
 /**
  * Compiles internal state into the exact `MetaFeedEnvelope` JSON format consumed by Aegis Overlay.
  */
@@ -279,6 +470,8 @@ export function compileMetaFeed(state, ddragonVersion) {
   const builds = {};
   for (const [key, b] of Object.entries(state.buckets || {})) {
     if (b.totalGames <= 0) continue;
+    const mpSlot = compileSlotItems(b, "mostPopular");
+    const hwSlot = compileSlotItems(b, "highestWinrate");
     builds[key] = {
       championId: b.championId,
       role: b.role,
@@ -286,10 +479,10 @@ export function compileMetaFeed(state, ddragonVersion) {
       totalGames: b.totalGames,
       mostPopularRunes: withRates(pickMostPopular(b.runes), b.totalGames),
       highestWinrateRunes: withRates(pickHighestWinrate(b.runes), b.totalGames),
-      mostPopularItems: withRates(pickMostPopular(b.items), b.totalGames),
-      highestWinrateItems: withRates(pickHighestWinrate(b.items), b.totalGames),
-      mostPlayedSkills: withRates(pickMostPopular(b.skills), b.totalGames),
-      mostWinningSkills: withRates(pickHighestWinrate(b.skills), b.totalGames),
+      mostPopularItems: mpSlot || withRates(pickMostPopular(b.items), b.totalGames),
+      highestWinrateItems: hwSlot || withRates(pickHighestWinrate(b.items), b.totalGames),
+      mostPlayedSkills: withPaddedSkillRates(pickMostPopular(b.skills), b.totalGames),
+      mostWinningSkills: withPaddedSkillRates(pickHighestWinrate(b.skills), b.totalGames),
     };
   }
 

@@ -106,3 +106,32 @@ test("merges incrementally on same patch and resets cleanly on new patch", () =>
   assert.equal(state.totalMatches, 1);
   assert.equal(state.patch, "16.25");
 });
+
+test("per-slot aggregation populates popularItems, situationalItems, and pads skills to 18", () => {
+  const extLegendary = new Set([...LEGENDARY, 6333, 3026, 3071]);
+  let state = createEmptyState("16.24");
+  const tl1 = makeTimeline([3153, 3124, 6672]);
+  tl1.info.frames[0].events.push(
+    { type: "ITEM_PURCHASED", participantId: 1, itemId: 3091, timestamp: 1400000 },
+    { type: "ITEM_PURCHASED", participantId: 1, itemId: 3302, timestamp: 1650000 },
+    { type: "ITEM_PURCHASED", participantId: 1, itemId: 6333, timestamp: 1850000 }
+  );
+  const tl2 = makeTimeline([3153, 3124, 6672]);
+  tl2.info.frames[0].events.push(
+    { type: "ITEM_PURCHASED", participantId: 1, itemId: 3091, timestamp: 1400000 },
+    { type: "ITEM_PURCHASED", participantId: 1, itemId: 3026, timestamp: 1650000 },
+    { type: "ITEM_PURCHASED", participantId: 1, itemId: 3071, timestamp: 1850000 }
+  );
+  state = mergeMatchIntoState(state, makeMatch("EUW1_10", "16.24.1", true), tl1, "16.24", extLegendary);
+  state = mergeMatchIntoState(state, makeMatch("EUW1_11", "16.24.1", true), tl2, "16.24", extLegendary);
+
+  const feed = compileMetaFeed(state, "16.24.1");
+  const yi = feed.builds["11:JUNGLE"];
+  assert.deepEqual(yi.mostPopularItems.boots, [3006]);
+  assert.deepEqual(yi.mostPopularItems.coreItems.slice(0, 2), [3153, 3124]);
+  assert.ok(yi.mostPopularItems.popularItems.includes(6672));
+  assert.ok(yi.mostPopularItems.popularItems.includes(3091));
+  assert.ok(yi.mostPopularItems.situationalItems.includes(3302) || yi.mostPopularItems.situationalItems.includes(6333));
+  assert.equal(yi.mostPlayedSkills.order.length, 18);
+  assert.equal(yi.mostPlayedSkills.order[15], "R");
+});

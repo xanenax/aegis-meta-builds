@@ -116,12 +116,25 @@ async function main() {
   }
 
   let processedThisRun = 0;
+  const maxPerRegion = Math.max(15, Math.ceil(MAX_MATCHES / Math.max(1, REGIONS.length)));
   for (const platform of REGIONS) {
     if (processedThisRun >= MAX_MATCHES) break;
     const regional = platformToRegional(platform);
+    const regionStart = processedThisRun;
+    const queuedSet = new Set();
+    const puuidQueue = [];
+    const seenIds = new Set(state.seenMatchIds);
 
+    const enqueue = (p) => {
+      if (typeof p === "string" && p.length > 0 && !queuedSet.has(p) && puuidQueue.length < 150) {
+        queuedSet.add(p);
+        puuidQueue.push(p);
+      }
+    };
+
+    // Seed high-elo PUUIDs from shuffled league-v4 tiers
     for (const tier of TIERS) {
-      if (processedThisRun >= MAX_MATCHES) break;
+      if (puuidQueue.length >= 90) break;
       const page = 1 + (Math.floor(Date.now() / 3_600_000) % 5);
       const leagueUrl =
         tier === "MASTER" || tier === "GRANDMASTER" || tier === "CHALLENGER"
@@ -134,37 +147,58 @@ async function main() {
         const j = Math.floor(Math.random() * (i + 1));
         [entries[i], entries[j]] = [entries[j], entries[i]];
       }
-      const puuids = entries
-        .map((e) => e?.puuid)
-        .filter((p) => typeof p === "string" && p.length > 0)
-        .slice(0, 35);
+      for (const e of entries.slice(0, 30)) {
+        enqueue(e?.puuid);
+      }
+    }
 
-      for (const puuid of puuids) {
-        if (processedThisRun >= MAX_MATCHES) break;
-        const idsUrl = `https://${regional}.api.riotgames.com/lol/match/v5/matches/by-puuid/${puuid}/ids?queue=420&count=3`;
-        const matchIds = await riotGet(idsUrl);
-        if (!Array.isArray(matchIds)) continue;
+    // Recursive participant crawl (same architecture used by Lolalytics / U.GG)
+    let qIdx = 0;
+    while (
+      qIdx < puuidQueue.length &&
+      processedThisRun < MAX_MATCHES &&
+      processedThisRun - regionStart < maxPerRegion
+    ) {
+      const puuid = puuidQueue[qIdx++];
+      const idsUrl = `https://${regional}.api.riotgames.com/lol/match/v5/matches/by-puuid/${puuid}/ids?queue=420&count=5`;
+      const matchIds = await riotGet(idsUrl);
+      if (!Array.isArray(matchIds)) continue;
 
-        for (const matchId of matchIds) {
-          if (processedThisRun >= MAX_MATCHES) break;
-          if (state.seenMatchIds.includes(matchId)) continue;
+      for (const matchId of matchIds) {
+        if (processedThisRun >= MAX_MATCHES || processedThisRun - regionStart >= maxPerRegion) {
+          break;
+        }
+        if (seenIds.has(matchId)) continue;
+        seenIds.add(matchId);
 
-          const matchJson = await riotGet(
-            `https://${regional}.api.riotgames.com/lol/match/v5/matches/${matchId}`
-          );
-          if (!matchJson) continue;
-          const timelineJson = await riotGet(
-            `https://${regional}.api.riotgames.com/lol/match/v5/matches/${matchId}/timeline`
-          );
+        const matchJson = await riotGet(
+          `https://${regional}.api.riotgames.com/lol/match/v5/matches/${matchId}`
+        );
+        if (!matchJson) continue;
 
-          const before = state.totalMatches;
-          state = mergeMatchIntoState(state, matchJson, timelineJson, patch, legendarySet);
-          if (state.totalMatches > before) {
-            processedThisRun += 1;
-            console.log(
-              `[${processedThisRun}/${MAX_MATCHES}] Merged ${matchId} (${platform}/${tier})`
-            );
-          }
+        // Filter patch & remakes BEFORE spending an extra API call on /timeline
+        const gv = matchJson?.info?.gameVersion || "";
+        const dur = Number(matchJson?.info?.gameDuration || 0);
+        if ((gv && majorMinorPatch(gv) !== patch) || (dur > 0 && dur < 300)) {
+          state.seenMatchIds.push(matchId);
+          continue;
+        }
+
+        // Enqueue fellow participants from valid high-elo matches
+        for (const p of matchJson?.info?.participants || []) {
+          enqueue(p?.puuid);
+        }
+
+        const timelineJson = await riotGet(
+          `https://${regional}.api.riotgames.com/lol/match/v5/matches/${matchId}/timeline`
+        );
+        if (!timelineJson) continue;
+
+        const before = state.totalMatches;
+        state = mergeMatchIntoState(state, matchJson, timelineJson, patch, legendarySet);
+        if (state.totalMatches > before) {
+          processedThisRun += 1;
+          console.log(`[${processedThisRun}/${MAX_MATCHES}] Merged ${matchId} (${platform})`);
         }
       }
     }
