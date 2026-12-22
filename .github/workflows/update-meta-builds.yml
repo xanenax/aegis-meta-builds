@@ -31,18 +31,18 @@ jobs:
         uses: actions/cache@v4
         with:
           path: state/raw-state.json
-          key: aegis-meta-state-${{ github.ref }}-${{ github.run_id }}
+          key: aegis-euw1-jungle-v2-${{ github.ref }}-${{ github.run_id }}
           restore-keys: |
-            aegis-meta-state-${{ github.ref }}-
+            aegis-euw1-jungle-v2-${{ github.ref }}-
 
-      - name: Collect Riot Match-V5 + Timeline builds
+      - name: Collect Riot EUW1 Jungle Match-V5 + Timeline builds
         env:
           RIOT_API_KEY: ${{ secrets.RIOT_API_KEY }}
-          RIOT_REGIONS: euw1,kr,na1,oc1
-          RIOT_TIERS: EMERALD,DIAMOND,MASTER
-          MAX_MATCHES_PER_RUN: "5000"
+          RIOT_REGIONS: euw1
+          RIOT_TIERS: CHALLENGER,GRANDMASTER,MASTER,DIAMOND,EMERALD
+          MAX_MATCHES_PER_RUN: "2000"
           MAX_RUNTIME_MINUTES: "25"
-          TIMELINE_EVERY_N: "6"
+          TIMELINE_EVERY_N: "3"
           RATE_LIMIT_PER_SEC: "16"
           RATE_LIMIT_PER_2MIN: "94"
           CONCURRENCY_PER_REGION: "4"

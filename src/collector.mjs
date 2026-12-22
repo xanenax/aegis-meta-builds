@@ -2,25 +2,29 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   KNOWN_BOOTS,
+  REGION_SCOPE,
+  ROLE_SCOPE,
+  STATE_VERSION,
   compileMetaFeed,
   createEmptyState,
   majorMinorPatch,
   mergeMatchIntoState,
   pruneStateForStorage,
 } from "./aggregator.mjs";
+import { JUNGLE_ROSTER_KEYS } from "./jungleRoster.mjs";
 
 const API_KEY = process.env.RIOT_API_KEY?.trim() || "";
-const REGIONS = (process.env.RIOT_REGIONS || "euw1,kr,na1,oc1")
+const REGIONS = (process.env.RIOT_REGIONS || "euw1")
   .split(",")
   .map((s) => s.trim().toLowerCase())
   .filter(Boolean);
-const TIERS = (process.env.RIOT_TIERS || "EMERALD,DIAMOND,MASTER")
+const TIERS = (process.env.RIOT_TIERS || "CHALLENGER,GRANDMASTER,MASTER,DIAMOND,EMERALD")
   .split(",")
   .map((s) => s.trim().toUpperCase())
   .filter(Boolean);
-const MAX_MATCHES = Math.max(20, Number(process.env.MAX_MATCHES_PER_RUN || "4500"));
+const MAX_MATCHES = Math.max(20, Number(process.env.MAX_MATCHES_PER_RUN || "2000"));
 const MAX_RUNTIME_MINUTES = Math.max(2, Number(process.env.MAX_RUNTIME_MINUTES || "25"));
-const TIMELINE_EVERY_N = Math.max(1, Number(process.env.TIMELINE_EVERY_N || "6"));
+const TIMELINE_EVERY_N = Math.max(1, Number(process.env.TIMELINE_EVERY_N || "3"));
 const RATE_LIMIT_PER_SEC = Math.max(1, Number(process.env.RATE_LIMIT_PER_SEC || "16"));
 const RATE_LIMIT_PER_2MIN = Math.max(10, Number(process.env.RATE_LIMIT_PER_2MIN || "94"));
 const CONCURRENCY_PER_REGION = Math.max(1, Math.min(8, Number(process.env.CONCURRENCY_PER_REGION || "4")));
@@ -164,7 +168,14 @@ function shuffleInPlace(arr) {
   }
 }
 
-async function collectRegion(platform, maxForRegion, patch, existingSeenIds, deadline) {
+async function collectRegion(
+  platform,
+  maxForRegion,
+  patch,
+  existingSeenIds,
+  timelineGamesByChamp,
+  deadline
+) {
   const regional = platformToRegional(platform);
   const startTimeSec = Math.floor(Date.now() / 1000) - 14 * 86400;
   const regionStart = Date.now();
@@ -172,6 +183,7 @@ async function collectRegion(platform, maxForRegion, patch, existingSeenIds, dea
   const activePuuids = [];
   const seedPuuids = [];
   const regionSeen = new Set(); // Local visited tracker so we never clone 250k existingSeenIds per region
+  const localTlCounts = new Map(timelineGamesByChamp);
   const collected = [];
   const skippedIds = [];
   let assignedCount = 0;
@@ -201,7 +213,11 @@ async function collectRegion(platform, maxForRegion, patch, existingSeenIds, dea
     const div = divisions[(slot + tIdx) % divisions.length];
     const page = 1 + ((slot + tIdx) % 8);
     const leagueUrl =
-      tier === "MASTER" || tier === "GRANDMASTER" || tier === "CHALLENGER"
+      tier === "CHALLENGER"
+        ? `https://${platform}.api.riotgames.com/lol/league/v4/challengerleagues/by-queue/RANKED_SOLO_5x5`
+        : tier === "GRANDMASTER"
+        ? `https://${platform}.api.riotgames.com/lol/league/v4/grandmasterleagues/by-queue/RANKED_SOLO_5x5`
+        : tier === "MASTER"
         ? `https://${platform}.api.riotgames.com/lol/league/v4/masterleagues/by-queue/RANKED_SOLO_5x5`
         : `https://${platform}.api.riotgames.com/lol/league/v4/entries/RANKED_SOLO_5x5/${tier}/${div}?page=${page}`;
 
@@ -260,7 +276,16 @@ async function collectRegion(platform, maxForRegion, patch, existingSeenIds, dea
             return { matchId, status: "short" };
           }
 
-          const needTimeline = assignedCount % TIMELINE_EVERY_N === 0;
+          const participants = matchJson?.info?.participants || [];
+          const jglChamps = participants
+            .filter((p) => String(p?.teamPosition || "").toUpperCase() === "JUNGLE")
+            .map((p) => Number(p?.championId || 0))
+            .filter((cid) => cid > 0 && JUNGLE_ROSTER_KEYS.has(cid));
+          const needsRareChampTimeline = jglChamps.some(
+            (cid) => (localTlCounts.get(cid) || 0) < 80
+          );
+          const needTimeline =
+            needsRareChampTimeline || assignedCount % TIMELINE_EVERY_N === 0;
           assignedCount += 1;
           let timelineJson = null;
           if (needTimeline && Date.now() < deadline) {
@@ -268,6 +293,11 @@ async function collectRegion(platform, maxForRegion, patch, existingSeenIds, dea
               `https://${regional}.api.riotgames.com/lol/match/v5/matches/${matchId}/timeline`,
               deadline
             );
+            if (timelineJson) {
+              for (const cid of jglChamps) {
+                localTlCounts.set(cid, (localTlCounts.get(cid) || 0) + 1);
+              }
+            }
           }
 
           return { matchId, status: "ok", matchJson, timelineJson };
@@ -281,8 +311,17 @@ async function collectRegion(platform, maxForRegion, patch, existingSeenIds, dea
         } else if (item.status === "short") {
           skippedIds.push(item.matchId);
         } else if (item.status === "ok") {
-          for (const p of item.matchJson?.info?.participants || []) {
-            enqueueActive(p?.puuid);
+          const parts = item.matchJson?.info?.participants || [];
+          // Enqueue the two junglers FIRST so the EUW1 crawl stays focused on active junglers
+          for (const p of parts) {
+            if (String(p?.teamPosition || "").toUpperCase() === "JUNGLE") {
+              enqueueActive(p?.puuid);
+            }
+          }
+          for (const p of parts) {
+            if (String(p?.teamPosition || "").toUpperCase() !== "JUNGLE") {
+              enqueueActive(p?.puuid);
+            }
           }
           if (item.timelineJson) timelineCount += 1;
           collected.push({
@@ -322,21 +361,34 @@ async function main() {
   if (fs.existsSync(statePath)) {
     try {
       const loaded = JSON.parse(fs.readFileSync(statePath, "utf8"));
-      if (loaded.patch === patch) {
+      if (loaded.patch === patch && loaded.stateVersion === STATE_VERSION) {
         state = loaded;
-        console.log(`Loaded existing state for patch ${patch} (${state.totalMatches} matches).`);
+        console.log(
+          `Loaded existing EUW1 Jungle state v${STATE_VERSION} for patch ${patch} (${state.totalMatches} matches).`
+        );
       } else {
-        console.log(`New patch detected (${loaded.patch} -> ${patch}). Resetting state cleanly.`);
+        console.log(
+          `Resetting state cleanly (patch ${loaded.patch} -> ${patch}, v${loaded.stateVersion ?? 1} -> v${STATE_VERSION}).`
+        );
       }
     } catch {
       console.warn("Could not parse raw-state.json, starting fresh.");
     }
   }
 
+  const timelineGamesByChamp = new Map();
+  for (const b of Object.values(state.buckets || {})) {
+    if (b?.role === ROLE_SCOPE && b?.championId > 0) {
+      timelineGamesByChamp.set(b.championId, Number(b.timelineGames || 0));
+    }
+  }
+
   const seenSet = new Set(state.seenMatchIds || []);
   const maxPerRegion = Math.max(20, Math.ceil(MAX_MATCHES / Math.max(1, REGIONS.length)));
   const results = await Promise.all(
-    REGIONS.map((platform) => collectRegion(platform, maxPerRegion, patch, seenSet, deadline))
+    REGIONS.map((platform) =>
+      collectRegion(platform, maxPerRegion, patch, seenSet, timelineGamesByChamp, deadline)
+    )
   );
 
   let processedThisRun = 0;
@@ -369,6 +421,8 @@ async function main() {
     JSON.stringify(
       {
         patch: feed.patch,
+        region: REGION_SCOPE,
+        roleScope: ROLE_SCOPE,
         ddragonVersion: feed.ddragonVersion,
         generatedAt: feed.generatedAt,
         totalMatchesAnalyzed: feed.totalMatchesAnalyzed,

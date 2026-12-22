@@ -254,3 +254,155 @@ test("pruneStateForStorage backfills/clears legacy items, dedups seenMatchIds, a
   assert.ok(Object.keys(b.runes).length <= 200);
   assert.ok("8000:8300:0" in b.runes);
 });
+
+test("keeps off-meta junglers like Sion and excludes non-jungle roles and pure non-junglers", () => {
+  const match = {
+    metadata: { matchId: "EUW1_ROSTER_1" },
+    info: {
+      gameVersion: "16.24.1",
+      gameDuration: 1800,
+      participants: [
+        {
+          participantId: 1,
+          teamId: 100,
+          championId: 14, // Sion (off-meta jungler -> KEEP)
+          teamPosition: "JUNGLE",
+          win: true,
+          summoner1Id: 6,
+          summoner2Id: 11,
+          kills: 6,
+          deaths: 2,
+          assists: 10,
+          totalMinionsKilled: 20,
+          neutralMinionsKilled: 190,
+          goldEarned: 13500,
+          totalDamageDealtToChampions: 24000,
+          visionScore: 30,
+          challenges: { jungleCsBefore10Minutes: 58, dragonTakedowns: 3, riftHeraldTakedowns: 1, baronTakedowns: 1 },
+        },
+        {
+          participantId: 2,
+          teamId: 200,
+          championId: 64, // Lee Sin (meta jungler -> KEEP)
+          teamPosition: "JUNGLE",
+          win: false,
+          summoner1Id: 11,
+          summoner2Id: 4,
+          kills: 3,
+          deaths: 5,
+          assists: 4,
+          totalMinionsKilled: 15,
+          neutralMinionsKilled: 165,
+          goldEarned: 11000,
+          totalDamageDealtToChampions: 16000,
+          visionScore: 22,
+        },
+        {
+          participantId: 3,
+          teamId: 100,
+          championId: 16,
+          teamPosition: "TOP",
+          win: true,
+        },
+        {
+          participantId: 4,
+          teamId: 200,
+          championId: 103,
+          teamPosition: "MIDDLE",
+          win: false,
+        },
+      ],
+    },
+  };
+
+  let state = createEmptyState("16.24");
+  state = mergeMatchIntoState(state, match, null, "16.24", LEGENDARY);
+  const sorakaTroll = {
+    metadata: { matchId: "EUW1_ROSTER_2" },
+    info: {
+      gameVersion: "16.24.1",
+      gameDuration: 1500,
+      participants: [
+        { participantId: 1, teamId: 100, championId: 16, teamPosition: "JUNGLE", win: false },
+      ],
+    },
+  };
+  state = mergeMatchIntoState(state, sorakaTroll, null, "16.24", LEGENDARY);
+
+  const feed = compileMetaFeed(state, "16.24.1");
+  assert.equal(feed.region, "EUW1");
+  assert.equal(feed.roleScope, "JUNGLE");
+  assert.ok(feed.builds["14:JUNGLE"], "Sion jungle should be included");
+  assert.ok(feed.builds["64:JUNGLE"], "Lee Sin jungle should be included");
+  assert.equal(feed.builds["16:JUNGLE"], undefined, "Soraka jungle should be excluded");
+  assert.equal(feed.builds["103:MIDDLE"], undefined, "Non-jungle roles should be excluded");
+});
+
+test("computes summoner spells, jungle pets, boots stats, benchmarks, and jungle matchups", () => {
+  const match = {
+    metadata: { matchId: "EUW1_DEEP_1" },
+    info: {
+      gameVersion: "16.24.1",
+      gameDuration: 1800, // 30 mins
+      participants: [
+        {
+          participantId: 1,
+          teamId: 100,
+          championId: 11, // Master Yi
+          teamPosition: "JUNGLE",
+          win: true,
+          summoner1Id: 4, // Flash
+          summoner2Id: 11, // Smite (normalized first!)
+          kills: 10,
+          deaths: 2,
+          assists: 6,
+          totalMinionsKilled: 30,
+          neutralMinionsKilled: 180,
+          goldEarned: 15000,
+          totalDamageDealtToChampions: 30000,
+          visionScore: 30,
+          challenges: { jungleCsBefore10Minutes: 64, dragonTakedowns: 3, riftHeraldTakedowns: 1, baronTakedowns: 1 },
+        },
+        {
+          participantId: 2,
+          teamId: 200,
+          championId: 64, // Lee Sin
+          teamPosition: "JUNGLE",
+          win: false,
+          summoner1Id: 11,
+          summoner2Id: 4,
+          kills: 4,
+          deaths: 6,
+          assists: 5,
+          totalMinionsKilled: 20,
+          neutralMinionsKilled: 150,
+          goldEarned: 11000,
+          totalDamageDealtToChampions: 18000,
+          visionScore: 24,
+        },
+      ],
+    },
+  };
+
+  let state = createEmptyState("16.24");
+  state = mergeMatchIntoState(state, match, makeTimeline([3153, 3124, 6672]), "16.24", LEGENDARY);
+  const feed = compileMetaFeed(state, "16.24.1");
+  const yi = feed.builds["11:JUNGLE"];
+  assert.equal(yi.region, "EUW1");
+  assert.equal(yi.winrate, 100);
+  assert.equal(yi.summonerSpells[0].spell1Id, 11);
+  assert.equal(yi.summonerSpells[0].spell2Id, 4);
+  assert.equal(yi.junglePets[0].itemId, 1102);
+  assert.equal(yi.bootsStats[0].itemId, 3006);
+  assert.equal(yi.bootsStats[0].pickrate, 100);
+  assert.equal(yi.benchmarks.avgCsPerMin, 7);
+  assert.equal(yi.benchmarks.avgJungleCsAt10, 64);
+  assert.equal(yi.benchmarks.kda, 8);
+  assert.equal(yi.benchmarks.avgObjectiveTakedowns, 5);
+  assert.equal(yi.bestMatchups[0].enemyChampionId, 64);
+  assert.equal(yi.bestMatchups[0].winrate, 100);
+
+  const lee = feed.builds["64:JUNGLE"];
+  assert.equal(lee.worstMatchups[0].enemyChampionId, 11);
+  assert.equal(lee.worstMatchups[0].winrate, 0);
+});

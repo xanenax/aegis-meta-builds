@@ -1,12 +1,17 @@
+import {
+  JUNGLE_PET_IDS,
+  JUNGLE_ROSTER_KEYS,
+  SMITE_SPELL_ID,
+} from "./jungleRoster.mjs";
+
+export const STATE_VERSION = 2;
+export const REGION_SCOPE = "EUW1";
+export const ROLE_SCOPE = "JUNGLE";
 export const KNOWN_BOOTS = new Set([3006, 3009, 3010, 3020, 3047, 3111, 3117, 3158]);
-export const VALID_ROLES = new Set(["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"]);
+export const VALID_ROLES = new Set(["JUNGLE"]);
 export const MAX_SEEN_MATCH_IDS = 250_000;
 const ROLE_DEFAULT_STARTER = {
-  TOP: [1054, 2003, 3340],
   JUNGLE: [1102, 2003, 3340],
-  MIDDLE: [1056, 2003, 3340],
-  BOTTOM: [1055, 2003, 3340],
-  UTILITY: [3865, 2003, 3340],
 };
 
 /**
@@ -265,16 +270,43 @@ export function extractTimelineData(timeline, legendarySet) {
 
 export function createEmptyState(patch) {
   return {
+    stateVersion: STATE_VERSION,
+    region: REGION_SCOPE,
     patch,
     totalMatches: 0,
     seenMatchIds: [],
-    buckets: {}, // "{champId}:{ROLE}" -> { championId, role, totalGames, runes, items, skills }
+    buckets: {}, // "{champId}:JUNGLE" -> deep EUW1 jungle stats
   };
 }
 
+function emptySums() {
+  return {
+    kills: 0,
+    deaths: 0,
+    assists: 0,
+    cs: 0,
+    gold: 0,
+    damage: 0,
+    vision: 0,
+    durationSec: 0,
+    jglCs10: 0,
+    jglCs10Count: 0,
+    dragons: 0,
+    objectives: 0,
+  };
+}
+
+function ensureBucketExtras(bucket) {
+  if (bucket.wins === undefined) bucket.wins = 0;
+  if (!bucket.spells) bucket.spells = {};
+  if (!bucket.pets) bucket.pets = {};
+  if (!bucket.matchups) bucket.matchups = {};
+  if (!bucket.sums) bucket.sums = emptySums();
+}
+
 /**
- * Incrementally merges a single match + timeline into state.
- * Automatically resets state if a new major.minor patch is encountered.
+ * Incrementally merges a single match + timeline into EUW1 Jungle-only state.
+ * Automatically resets state if a new major.minor patch or stateVersion is encountered.
  * Accepts an optional `seenSet` (Set) for O(1) duplicate checks at high scale.
  */
 export function mergeMatchIntoState(
@@ -286,10 +318,15 @@ export function mergeMatchIntoState(
   seenSet = null
 ) {
   const targetPatch = majorMinorPatch(currentPatch);
-  if (state.patch && majorMinorPatch(state.patch) !== targetPatch) {
+  if (
+    state.stateVersion !== STATE_VERSION ||
+    (state.patch && majorMinorPatch(state.patch) !== targetPatch)
+  ) {
     state = createEmptyState(targetPatch);
     if (seenSet) seenSet.clear();
   }
+  state.stateVersion = STATE_VERSION;
+  state.region = REGION_SCOPE;
   state.patch = targetPatch;
 
   const matchId = matchJson?.metadata?.matchId;
@@ -316,18 +353,32 @@ export function mergeMatchIntoState(
     return state;
   }
 
+  const junglers = participants.filter(
+    (p) => String(p?.teamPosition || "").toUpperCase() === "JUNGLE"
+  );
+  if (junglers.length === 0) {
+    if (matchId) {
+      state.seenMatchIds.push(matchId);
+      seenSet?.add(matchId);
+    }
+    return state;
+  }
+
   const hasTimeline = Boolean(timelineJson && Array.isArray(timelineJson?.info?.frames));
   const { itemsByPid, skillsByPid } = hasTimeline
     ? extractTimelineData(timelineJson, legendarySet)
     : { itemsByPid: new Map(), skillsByPid: new Map() };
 
-  for (const p of participants) {
+  for (const p of junglers) {
     const championId = Number(p?.championId || 0);
-    if (championId <= 0) continue;
-    const rawRole = String(p?.teamPosition || "").toUpperCase();
-    if (!VALID_ROLES.has(rawRole)) continue;
+    if (championId <= 0 || !JUNGLE_ROSTER_KEYS.has(championId)) continue;
+    const rawRole = ROLE_SCOPE;
     const win = Boolean(p?.win);
     const pid = Number(p?.participantId || 0);
+    const teamId = Number(p?.teamId || 0);
+
+    const enemyJungler = junglers.find((o) => Number(o?.teamId || 0) !== teamId);
+    const enemyChampionId = Number(enemyJungler?.championId || 0);
 
     const bKey = `${championId}:${rawRole}`;
     let bucket = state.buckets[bKey];
@@ -336,10 +387,15 @@ export function mergeMatchIntoState(
         championId,
         role: rawRole,
         totalGames: 0,
+        wins: 0,
         timelineGames: 0,
         runes: {},
         items: {},
         skills: {},
+        spells: {},
+        pets: {},
+        matchups: {},
+        sums: emptySums(),
         slotStats: {
           starters: {},
           boots: {},
@@ -351,8 +407,51 @@ export function mergeMatchIntoState(
       };
       state.buckets[bKey] = bucket;
     }
+    ensureBucketExtras(bucket);
     bucket.totalGames += 1;
+    if (win) bucket.wins += 1;
     const ss = ensureSlotStats(bucket);
+
+    // 0. Summoner spells (Smite first when present, else sorted ascending)
+    const rawS1 = Number(p?.summoner1Id || 0);
+    const rawS2 = Number(p?.summoner2Id || 0);
+    if (rawS1 > 0 && rawS2 > 0) {
+      let s1 = rawS1;
+      let s2 = rawS2;
+      if (s2 === SMITE_SPELL_ID && s1 !== SMITE_SPELL_ID) {
+        s1 = rawS2;
+        s2 = rawS1;
+      } else if (s1 !== SMITE_SPELL_ID && s2 !== SMITE_SPELL_ID && s1 > s2) {
+        s1 = rawS2;
+        s2 = rawS1;
+      }
+      bumpCounter(bucket.spells, `${s1}:${s2}`, { spell1Id: s1, spell2Id: s2 }, win);
+    }
+
+    // 0b. Jungle vs Jungle Matchup
+    if (enemyChampionId > 0 && enemyChampionId !== championId) {
+      bumpCounter(bucket.matchups, String(enemyChampionId), { enemyChampionId }, win);
+    }
+
+    // 0c. Benchmark sums
+    const ch = p?.challenges || {};
+    bucket.sums.kills += Number(p?.kills || 0);
+    bucket.sums.deaths += Number(p?.deaths || 0);
+    bucket.sums.assists += Number(p?.assists || 0);
+    bucket.sums.cs += Number(p?.totalMinionsKilled || 0) + Number(p?.neutralMinionsKilled || 0);
+    bucket.sums.gold += Number(p?.goldEarned || 0);
+    bucket.sums.damage += Number(p?.totalDamageDealtToChampions || 0);
+    bucket.sums.vision += Number(p?.visionScore || 0);
+    bucket.sums.durationSec += Math.max(0, duration);
+    if (typeof ch.jungleCsBefore10Minutes === "number" && Number.isFinite(ch.jungleCsBefore10Minutes)) {
+      bucket.sums.jglCs10 += ch.jungleCsBefore10Minutes;
+      bucket.sums.jglCs10Count += 1;
+    }
+    const dragonTd = Number(ch.dragonTakedowns || 0);
+    const heraldTd = Number(ch.riftHeraldTakedowns || 0);
+    const baronTd = Number(ch.baronTakedowns || 0);
+    bucket.sums.dragons += dragonTd;
+    bucket.sums.objectives += dragonTd + heraldTd + baronTd;
 
     // 1. Runes
     const runes = extractParticipantRunes(p);
@@ -364,8 +463,14 @@ export function mergeMatchIntoState(
       bucket.runes[rKey] = cur;
     }
 
-    // 2. Items (exact chronological purchase order when timeline present, else final-inventory fast pass)
+    // 2. Items + Jungle Pet (exact chronological purchase order when timeline present, else final-inventory fast pass)
     const tlItems = itemsByPid.get(pid);
+    if (tlItems && tlItems.starter.length > 0) {
+      const petId = tlItems.starter.find((id) => JUNGLE_PET_IDS.has(id));
+      if (petId) {
+        bumpCounter(bucket.pets, String(petId), { itemId: petId }, win);
+      }
+    }
     if (tlItems && tlItems.legendaries.length > 0) {
       const starterItems = tlItems.starter.length > 0 ? tlItems.starter : ROLE_DEFAULT_STARTER[rawRole];
       const boots = tlItems.boots;
@@ -448,7 +553,12 @@ export function pruneStateForStorage(state) {
     state.seenMatchIds = [];
   }
 
-  for (const bucket of Object.values(state.buckets || {})) {
+  for (const [key, bucket] of Object.entries(state.buckets || {})) {
+    if (!key.endsWith(":JUNGLE") || !JUNGLE_ROSTER_KEYS.has(bucket.championId)) {
+      delete state.buckets[key];
+      continue;
+    }
+    ensureBucketExtras(bucket);
     ensureSlotStats(bucket);
     bucket.items = {};
     if (bucket.slotStats && "corePairs" in bucket.slotStats) {
@@ -468,6 +578,13 @@ export function pruneStateForStorage(state) {
       const nextRunes = {};
       for (const k of keepKeys) nextRunes[k] = bucket.runes[k];
       bucket.runes = nextRunes;
+    }
+    const matchupEntries = Object.entries(bucket.matchups || {});
+    if (matchupEntries.length > 100) {
+      matchupEntries.sort((a, b) => b[1].games - a[1].games);
+      const nextMatchups = {};
+      for (const [k, v] of matchupEntries.slice(0, 100)) nextMatchups[k] = v;
+      bucket.matchups = nextMatchups;
     }
   }
   return state;
@@ -598,20 +715,114 @@ function withPaddedSkillRates(entry, totalGames) {
   return res;
 }
 
+function compileBenchmarks(bucket) {
+  const s = bucket.sums;
+  const g = Math.max(0, bucket.totalGames || 0);
+  if (!s || g <= 0 || !s.durationSec || s.durationSec <= 0) return null;
+  const mins = Math.max(0.1, s.durationSec / 60);
+  const avgKills = round1(s.kills / g);
+  const avgDeaths = round1(s.deaths / g);
+  const avgAssists = round1(s.assists / g);
+  const kda = Math.round(((s.kills + s.assists) / Math.max(1, s.deaths)) * 100) / 100;
+  return {
+    avgKills,
+    avgDeaths,
+    avgAssists,
+    kda,
+    avgCsPerMin: round1(s.cs / mins),
+    avgJungleCsAt10: s.jglCs10Count > 0 ? round1(s.jglCs10 / s.jglCs10Count) : null,
+    avgGoldPerMin: Math.round(s.gold / mins),
+    avgDamagePerMin: Math.round(s.damage / mins),
+    avgVisionPerMin: Math.round((s.vision / mins) * 100) / 100,
+    avgDragonTakedowns: Math.round((s.dragons / g) * 100) / 100,
+    avgObjectiveTakedowns: Math.round((s.objectives / g) * 100) / 100,
+    avgGameMinutes: round1(mins / g),
+  };
+}
+
 /**
- * Compiles internal state into the exact `MetaFeedEnvelope` JSON format consumed by Aegis Overlay.
+ * Compiles internal EUW1 Jungle state into the exact `MetaFeedEnvelope` JSON format consumed by Aegis Overlay.
  */
 export function compileMetaFeed(state, ddragonVersion) {
   const builds = {};
+  const totalMatches = Math.max(1, state.totalMatches || 0);
+
   for (const [key, b] of Object.entries(state.buckets || {})) {
     if (b.totalGames <= 0) continue;
+    if (b.role !== ROLE_SCOPE || !JUNGLE_ROSTER_KEYS.has(b.championId)) continue;
+    ensureBucketExtras(b);
+    const ss = ensureSlotStats(b);
     const mpSlot = compileSlotItems(b, "mostPopular");
     const hwSlot = compileSlotItems(b, "highestWinrate");
+
+    const summonerSpells = Object.values(b.spells || {})
+      .sort((a, z) => z.games - a.games)
+      .slice(0, 3)
+      .map((entry) => withRates(entry, b.totalGames));
+
+    const petDenom = Object.values(b.pets || {}).reduce((acc, e) => acc + Number(e?.games || 0), 0);
+    const junglePets = Object.values(b.pets || {})
+      .sort((a, z) => z.games - a.games)
+      .map((entry) => withRates(entry, Math.max(1, petDenom)));
+
+    const bootsDenom = Object.values(ss.boots || {}).reduce(
+      (acc, e) => acc + Number(e?.games || 0),
+      0
+    );
+    const bootsStats = Object.values(ss.boots || {})
+      .sort((a, z) => z.games - a.games)
+      .slice(0, 4)
+      .map((entry) => ({
+        itemId: entry.id,
+        games: entry.games,
+        wins: entry.wins,
+        winrate: round1((entry.wins / Math.max(1, entry.games)) * 100),
+        pickrate: round1((entry.games / Math.max(1, bootsDenom)) * 100),
+      }));
+
+    const minMatchupGames = b.totalGames >= 40 ? 3 : 1;
+    const eligibleMatchups = Object.values(b.matchups || {}).filter(
+      (m) => m.games >= minMatchupGames
+    );
+    const bestMatchups = [...eligibleMatchups]
+      .sort(
+        (a, z) =>
+          wilsonLowerBound(z.wins, z.games) - wilsonLowerBound(a.wins, a.games) ||
+          z.games - a.games
+      )
+      .slice(0, 6)
+      .map((m) => ({
+        enemyChampionId: m.enemyChampionId,
+        games: m.games,
+        wins: m.wins,
+        winrate: round1((m.wins / Math.max(1, m.games)) * 100),
+      }));
+    const bestIds = new Set(bestMatchups.map((m) => m.enemyChampionId));
+    const worstRaw = [...eligibleMatchups].sort(
+      (a, z) =>
+        wilsonLowerBound(z.games - z.wins, z.games) - wilsonLowerBound(a.games - a.wins, a.games) ||
+        z.games - a.games
+    );
+    const worstMatchups = worstRaw
+      .filter((m) => !bestIds.has(m.enemyChampionId))
+      .concat(worstRaw.filter((m) => bestIds.has(m.enemyChampionId)))
+      .slice(0, 6)
+      .map((m) => ({
+        enemyChampionId: m.enemyChampionId,
+        games: m.games,
+        wins: m.wins,
+        winrate: round1((m.wins / Math.max(1, m.games)) * 100),
+      }));
+
     builds[key] = {
       championId: b.championId,
       role: b.role,
+      region: REGION_SCOPE,
       patch: ddragonVersion,
       totalGames: b.totalGames,
+      wins: b.wins || 0,
+      winrate: round1(((b.wins || 0) / Math.max(1, b.totalGames)) * 100),
+      pickrate: round1((b.totalGames / totalMatches) * 100),
       timelineGames: b.timelineGames || 0,
       mostPopularRunes: withRates(pickMostPopular(b.runes), b.totalGames),
       highestWinrateRunes: withRates(pickHighestWinrate(b.runes), b.totalGames),
@@ -619,11 +830,19 @@ export function compileMetaFeed(state, ddragonVersion) {
       highestWinrateItems: hwSlot || withRates(pickHighestWinrate(b.items), b.totalGames),
       mostPlayedSkills: withPaddedSkillRates(pickMostPopular(b.skills), b.totalGames),
       mostWinningSkills: withPaddedSkillRates(pickHighestWinrate(b.skills), b.totalGames),
+      summonerSpells,
+      junglePets,
+      bootsStats,
+      benchmarks: compileBenchmarks(b),
+      bestMatchups,
+      worstMatchups,
     };
   }
 
   return {
     schemaVersion: 1,
+    region: REGION_SCOPE,
+    roleScope: ROLE_SCOPE,
     patch: state.patch,
     ddragonVersion,
     generatedAt: new Date().toISOString(),
