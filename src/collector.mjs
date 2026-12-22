@@ -164,13 +164,16 @@ async function collectRegion(platform, maxForRegion, patch, existingSeenIds) {
         enqueue(p?.puuid);
       }
 
-      const timelineJson = await riotGet(
-        `https://${regional}.api.riotgames.com/lol/match/v5/matches/${matchId}/timeline`
-      );
-      if (!timelineJson) continue;
+      // Hybrid fast pass: fetch /timeline on every 2nd match (exact buy/skill order + 2x rune/item volume!)
+      let timelineJson = null;
+      if (collected.length % 2 === 0) {
+        timelineJson = await riotGet(
+          `https://${regional}.api.riotgames.com/lol/match/v5/matches/${matchId}/timeline`
+        );
+      }
 
       collected.push({ matchId, matchJson, timelineJson });
-      if (collected.length % 10 === 0 || collected.length === maxForRegion) {
+      if (collected.length % 15 === 0 || collected.length === maxForRegion) {
         console.log(`[${platform}] Collected ${collected.length}/${maxForRegion} matches`);
       }
     }

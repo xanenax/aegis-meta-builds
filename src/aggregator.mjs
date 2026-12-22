@@ -123,14 +123,55 @@ export function padSkillOrderTo18(order, priority) {
 
 function ensureSlotStats(bucket) {
   if (!bucket.slotStats) {
-    bucket.slotStats = {
+    const ss = {
       starters: {},
       boots: {},
       slot1: {},
-      corePairs: {},
+      slot2: {},
       slot3Plus: {},
       allLegendaries: {},
     };
+    // Backfill from legacy bucket.items so older cached matches are never lost
+    for (const legacy of Object.values(bucket.items || {})) {
+      const g = Number(legacy?.games || 0);
+      const w = Number(legacy?.wins || 0);
+      if (g <= 0) continue;
+      const addWeighted = (map, key, payload) => {
+        const cur = map[key] || { ...payload, games: 0, wins: 0 };
+        cur.games += g;
+        cur.wins += w;
+        map[key] = cur;
+      };
+      if (Array.isArray(legacy.starterItems) && legacy.starterItems.length > 0) {
+        addWeighted(ss.starters, legacy.starterItems.join(","), { items: legacy.starterItems });
+      }
+      if (Array.isArray(legacy.boots) && legacy.boots[0]) {
+        addWeighted(ss.boots, String(legacy.boots[0]), { id: legacy.boots[0] });
+      }
+      const core = Array.isArray(legacy.coreItems) ? legacy.coreItems : [];
+      if (core[0]) addWeighted(ss.slot1, String(core[0]), { id: core[0] });
+      if (core[1]) addWeighted(ss.slot2, String(core[1]), { id: core[1] });
+      for (const id of core.slice(2)) {
+        addWeighted(ss.slot3Plus, String(id), { id });
+      }
+      for (const id of [...core, ...(legacy.situationalItems || [])]) {
+        if (id > 0) addWeighted(ss.allLegendaries, String(id), { id });
+      }
+    }
+    bucket.slotStats = ss;
+  } else if (!bucket.slotStats.slot2) {
+    bucket.slotStats.slot2 = {};
+    for (const legacy of Object.values(bucket.items || {})) {
+      const g = Number(legacy?.games || 0);
+      const w = Number(legacy?.wins || 0);
+      const c1 = legacy?.coreItems?.[1];
+      if (g > 0 && c1) {
+        const cur = bucket.slotStats.slot2[String(c1)] || { id: c1, games: 0, wins: 0 };
+        cur.games += g;
+        cur.wins += w;
+        bucket.slotStats.slot2[String(c1)] = cur;
+      }
+    }
   }
   return bucket.slotStats;
 }
@@ -239,7 +280,10 @@ export function mergeMatchIntoState(state, matchJson, timelineJson, currentPatch
     return state;
   }
 
-  const { itemsByPid, skillsByPid } = extractTimelineData(timelineJson, legendarySet);
+  const hasTimeline = Boolean(timelineJson && Array.isArray(timelineJson?.info?.frames));
+  const { itemsByPid, skillsByPid } = hasTimeline
+    ? extractTimelineData(timelineJson, legendarySet)
+    : { itemsByPid: new Map(), skillsByPid: new Map() };
 
   for (const p of participants) {
     const championId = Number(p?.championId || 0);
@@ -283,7 +327,7 @@ export function mergeMatchIntoState(state, matchJson, timelineJson, currentPatch
       bucket.runes[rKey] = cur;
     }
 
-    // 2. Items (exact chronological purchase order + per-slot aggregation)
+    // 2. Items (exact chronological purchase order when timeline present, else final-inventory fast pass)
     const tlItems = itemsByPid.get(pid);
     if (tlItems && tlItems.legendaries.length > 0) {
       const coreItems = tlItems.legendaries.slice(0, 3);
@@ -303,7 +347,6 @@ export function mergeMatchIntoState(state, matchJson, timelineJson, currentPatch
       if (win) cur.wins += 1;
       bucket.items[iKey] = cur;
 
-      // Per-slot counters (matches Lolalytics / DPM.LOL / U.GG aggregation)
       bumpCounter(ss.starters, starterItems.join(","), { items: starterItems }, win);
       for (const bId of boots.slice(0, 1)) {
         bumpCounter(ss.boots, String(bId), { id: bId }, win);
@@ -311,15 +354,29 @@ export function mergeMatchIntoState(state, matchJson, timelineJson, currentPatch
       if (tlItems.legendaries[0]) {
         bumpCounter(ss.slot1, String(tlItems.legendaries[0]), { id: tlItems.legendaries[0] }, win);
       }
-      if (tlItems.legendaries.length >= 2) {
-        const pair = [tlItems.legendaries[0], tlItems.legendaries[1]];
-        bumpCounter(ss.corePairs, pair.join(","), { items: pair }, win);
+      if (tlItems.legendaries[1]) {
+        bumpCounter(ss.slot2, String(tlItems.legendaries[1]), { id: tlItems.legendaries[1] }, win);
       }
       for (const id of tlItems.legendaries.slice(2, 4)) {
         bumpCounter(ss.slot3Plus, String(id), { id }, win);
       }
       for (const id of tlItems.legendaries) {
         bumpCounter(ss.allLegendaries, String(id), { id }, win);
+      }
+    } else if (!hasTimeline) {
+      // Match-only fast pass: doubles rune & item sample speed at half the Riot API calls
+      const seenItems = new Set();
+      let bootFound = false;
+      for (let slot = 0; slot <= 5; slot++) {
+        const id = Number(p?.[`item${slot}`] || 0);
+        if (id <= 0 || seenItems.has(id)) continue;
+        seenItems.add(id);
+        if (KNOWN_BOOTS.has(id) && !bootFound) {
+          bootFound = true;
+          bumpCounter(ss.boots, String(id), { id }, win);
+        } else if (legendarySet.has(id)) {
+          bumpCounter(ss.allLegendaries, String(id), { id }, win);
+        }
       }
     }
 
@@ -373,8 +430,7 @@ function withRates(entry, totalGames) {
 }
 
 function compileSlotItems(bucket, mode) {
-  const ss = bucket.slotStats;
-  if (!ss) return null;
+  const ss = ensureSlotStats(bucket);
   const sortFn =
     mode === "highestWinrate"
       ? (a, b) => wilsonLowerBound(b.wins, b.games) - wilsonLowerBound(a.wins, a.games) || b.games - a.games
@@ -383,11 +439,11 @@ function compileSlotItems(bucket, mode) {
   const startersSorted = Object.values(ss.starters || {}).sort((a, b) => b.games - a.games);
   const bootsSorted = Object.values(ss.boots || {}).sort(sortFn);
   const slot1Sorted = Object.values(ss.slot1 || {}).sort(sortFn);
-  const pairsSorted = Object.values(ss.corePairs || {}).sort(sortFn);
+  const slot2Sorted = Object.values(ss.slot2 || {}).sort(sortFn);
   const slot3Sorted = Object.values(ss.slot3Plus || {}).sort(sortFn);
-  const allSorted = Object.values(ss.allLegendaries || {}).sort((a, b) => b.games - a.games);
+  const allSorted = Object.values(ss.allLegendaries || {}).sort(sortFn);
 
-  if (pairsSorted.length === 0 && slot1Sorted.length === 0) return null;
+  if (slot1Sorted.length === 0 && allSorted.length === 0) return null;
 
   const total = Math.max(1, bucket.totalGames);
   const starterItems =
@@ -399,20 +455,18 @@ function compileSlotItems(bucket, mode) {
     boots.push(bootsSorted[1].id);
   }
 
-  let core2 = [];
-  let coreGames = 0;
-  let coreWins = 0;
-  if (pairsSorted[0]) {
-    core2 = [...pairsSorted[0].items];
-    coreGames = pairsSorted[0].games;
-    coreWins = pairsSorted[0].wins;
-  } else if (slot1Sorted[0]) {
-    core2 = [slot1Sorted[0].id];
-    coreGames = slot1Sorted[0].games;
-    coreWins = slot1Sorted[0].wins;
-    const second = allSorted.find((x) => x.id !== core2[0]);
-    if (second) core2.push(second.id);
-  }
+  // True per-slot core selection (matches Blitz / OP.GG / Lolalytics statistical aggregation)
+  const core1Entry = slot1Sorted[0] || allSorted[0];
+  const core2Entry =
+    slot2Sorted.find((x) => x.id !== core1Entry?.id) ||
+    allSorted.find((x) => x.id !== core1Entry?.id);
+
+  const core2 = [];
+  if (core1Entry) core2.push(core1Entry.id);
+  if (core2Entry && core2Entry.id !== core1Entry?.id) core2.push(core2Entry.id);
+
+  const coreGames = core1Entry?.games || 0;
+  const coreWins = core1Entry?.wins || 0;
 
   const popularItems = [];
   for (const entry of slot3Sorted) {
@@ -421,7 +475,7 @@ function compileSlotItems(bucket, mode) {
       if (popularItems.length >= 4) break;
     }
   }
-  if (popularItems.length < 3) {
+  if (popularItems.length < 4) {
     for (const entry of allSorted) {
       if (!core2.includes(entry.id) && !popularItems.includes(entry.id)) {
         popularItems.push(entry.id);
@@ -435,8 +489,9 @@ function compileSlotItems(bucket, mode) {
     coreItems.push(popularItems[0]);
   }
 
+  const allByPop = Object.values(ss.allLegendaries || {}).sort((a, b) => b.games - a.games);
   const situationalItems = [];
-  for (const entry of allSorted) {
+  for (const entry of allByPop) {
     if (!core2.includes(entry.id) && !popularItems.includes(entry.id)) {
       situationalItems.push(entry.id);
       if (situationalItems.length >= 14) break;

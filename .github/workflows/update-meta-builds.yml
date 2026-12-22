@@ -2,7 +2,7 @@ name: Update Aegis Meta Builds
 
 on:
   schedule:
-    - cron: "*/30 * * * *" # Alle 30 Min parallel (EUW, KR, NA)
+    - cron: "*/30 * * * *" # Alle 30 Min parallel (EUW, KR, NA, OC1)
   workflow_dispatch: {}
 
 permissions:
@@ -37,9 +37,9 @@ jobs:
       - name: Collect Riot Match-V5 + Timeline builds
         env:
           RIOT_API_KEY: ${{ secrets.RIOT_API_KEY }}
-          RIOT_REGIONS: euw1,kr,na1
+          RIOT_REGIONS: euw1,kr,na1,oc1
           RIOT_TIERS: EMERALD,DIAMOND,MASTER
-          MAX_MATCHES_PER_RUN: "300"
+          MAX_MATCHES_PER_RUN: "560"
           RATE_LIMIT_PER_SEC: "15"
           RATE_LIMIT_PER_2MIN: "85"
         run: node src/collector.mjs

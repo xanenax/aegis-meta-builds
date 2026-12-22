@@ -135,3 +135,37 @@ test("per-slot aggregation populates popularItems, situationalItems, and pads sk
   assert.equal(yi.mostPlayedSkills.order.length, 18);
   assert.equal(yi.mostPlayedSkills.order[15], "R");
 });
+
+test("supports hybrid match-only fast pass and legacy slotStats backfill", () => {
+  const fastMatch = makeMatch("EUW1_20", "16.24.1", true);
+  fastMatch.info.participants[0].item0 = 3153;
+  fastMatch.info.participants[0].item1 = 3124;
+  fastMatch.info.participants[0].item2 = 3006;
+
+  let state = createEmptyState("16.24");
+  state.buckets["11:JUNGLE"] = {
+    championId: 11,
+    role: "JUNGLE",
+    totalGames: 5,
+    runes: {},
+    items: {
+      "3006|3153,3124,6672": {
+        starterItems: [1102, 2003, 3340],
+        boots: [3006],
+        coreItems: [3153, 3124, 6672],
+        situationalItems: [3091],
+        games: 5,
+        wins: 3,
+      },
+    },
+    skills: {},
+  };
+
+  state = mergeMatchIntoState(state, fastMatch, null, "16.24", LEGENDARY);
+  const feed = compileMetaFeed(state, "16.24.1");
+  const yi = feed.builds["11:JUNGLE"];
+  assert.equal(yi.totalGames, 6);
+  assert.deepEqual(yi.mostPopularItems.coreItems.slice(0, 2), [3153, 3124]);
+  assert.equal(yi.mostPopularItems.games, 5);
+  assert.ok(yi.mostPopularItems.boots.includes(3006));
+});
