@@ -6,10 +6,11 @@ import {
   createEmptyState,
   majorMinorPatch,
   mergeMatchIntoState,
+  pruneStateForStorage,
 } from "./aggregator.mjs";
 
 const API_KEY = process.env.RIOT_API_KEY?.trim() || "";
-const REGIONS = (process.env.RIOT_REGIONS || "euw1")
+const REGIONS = (process.env.RIOT_REGIONS || "euw1,kr,na1,oc1")
   .split(",")
   .map((s) => s.trim().toLowerCase())
   .filter(Boolean);
@@ -17,9 +18,14 @@ const TIERS = (process.env.RIOT_TIERS || "EMERALD,DIAMOND,MASTER")
   .split(",")
   .map((s) => s.trim().toUpperCase())
   .filter(Boolean);
-const MAX_MATCHES = Math.max(5, Number(process.env.MAX_MATCHES_PER_RUN || "40"));
-const MAX_PER_SEC = Math.max(1, Number(process.env.RATE_LIMIT_PER_SEC || "15"));
-const MAX_PER_2MIN = Math.max(10, Number(process.env.RATE_LIMIT_PER_2MIN || "85"));
+const MAX_MATCHES = Math.max(20, Number(process.env.MAX_MATCHES_PER_RUN || "4500"));
+const MAX_RUNTIME_MINUTES = Math.max(2, Number(process.env.MAX_RUNTIME_MINUTES || "25"));
+const TIMELINE_EVERY_N = Math.max(1, Number(process.env.TIMELINE_EVERY_N || "6"));
+const RATE_LIMIT_PER_SEC = Math.max(1, Number(process.env.RATE_LIMIT_PER_SEC || "16"));
+const RATE_LIMIT_PER_2MIN = Math.max(10, Number(process.env.RATE_LIMIT_PER_2MIN || "94"));
+const CONCURRENCY_PER_REGION = Math.max(1, Math.min(8, Number(process.env.CONCURRENCY_PER_REGION || "4")));
+
+const WINDOW_2MIN_MS = 121_000; // 1s safety buffer over Riot's 120s window
 
 if (!API_KEY) {
   console.error("ERROR: RIOT_API_KEY environment variable is required.");
@@ -34,39 +40,84 @@ function platformToRegional(platform) {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-// Per-host sliding-window limiters: europe, americas, and asia each have independent 100/2min buckets.
+// Per-host sliding-window limiters: europe, americas, asia, and sea each have independent 100/2min buckets.
 const hostTimestamps = new Map();
 
-async function acquireRateSlot(url) {
+function getHostTimestamps(url) {
   const host = new URL(url).host;
   let timestamps = hostTimestamps.get(host);
   if (!timestamps) {
     timestamps = [];
     hostTimestamps.set(host, timestamps);
   }
-  while (true) {
-    const now = Date.now();
-    while (timestamps.length > 0 && now - timestamps[0] > 120_000) {
-      timestamps.shift();
-    }
-    const lastSec = timestamps.filter((t) => now - t < 1000).length;
-    if (lastSec < MAX_PER_SEC && timestamps.length < MAX_PER_2MIN) {
-      timestamps.push(now);
-      return;
-    }
-    await sleep(lastSec >= MAX_PER_SEC ? 250 : 1200);
+  return timestamps;
+}
+
+function syncHostWindow(url, serverCount2Min) {
+  const timestamps = getHostTimestamps(url);
+  const now = Date.now();
+  while (timestamps.length > 0 && now - timestamps[0] > WINDOW_2MIN_MS) {
+    timestamps.shift();
+  }
+  const target = Math.min(RATE_LIMIT_PER_2MIN + 10, serverCount2Min);
+  while (timestamps.length < target) {
+    timestamps.push(now);
   }
 }
 
-async function riotGet(url) {
-  for (let attempt = 0; attempt < 3; attempt++) {
-    await acquireRateSlot(url);
-    const res = await fetch(url, {
-      headers: { "X-Riot-Token": API_KEY },
-    });
+async function acquireRateSlot(url, deadline) {
+  const timestamps = getHostTimestamps(url);
+  while (true) {
+    if (Date.now() >= deadline) return false;
+    const now = Date.now();
+    while (timestamps.length > 0 && now - timestamps[0] > WINDOW_2MIN_MS) {
+      timestamps.shift();
+    }
+    let lastSec = 0;
+    for (let i = timestamps.length - 1; i >= 0; i--) {
+      if (now - timestamps[i] < 1000) lastSec += 1;
+      else break;
+    }
+    if (lastSec < RATE_LIMIT_PER_SEC && timestamps.length < RATE_LIMIT_PER_2MIN) {
+      timestamps.push(now);
+      return true;
+    }
+    const waitMs =
+      lastSec >= RATE_LIMIT_PER_SEC
+        ? Math.max(120, 1020 - (now - timestamps[timestamps.length - lastSec]))
+        : Math.max(250, Math.min(3000, WINDOW_2MIN_MS - (now - timestamps[0]) + 50));
+    if (now + waitMs >= deadline) return false;
+    await sleep(waitMs);
+  }
+}
+
+async function riotGet(url, deadline) {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const okSlot = await acquireRateSlot(url, deadline);
+    if (!okSlot) return null;
+
+    let res;
+    try {
+      res = await fetch(url, {
+        headers: { "X-Riot-Token": API_KEY },
+      });
+    } catch (err) {
+      console.warn(`Fetch error on attempt ${attempt + 1}: ${err?.message || err}`);
+      if (Date.now() + 1500 >= deadline) return null;
+      await sleep(1500);
+      continue;
+    }
+
+    const countHeader = res.headers.get("x-app-rate-limit-count");
+    if (countHeader) {
+      const m = countHeader.match(/(\d+):120/);
+      if (m) syncHostWindow(url, Number(m[1]));
+    }
+
     if (res.status === 429) {
-      const retry = Math.max(2, Number(res.headers.get("retry-after") || "5"));
-      console.warn(`Rate limited (429), sleeping ${retry}s...`);
+      const retry = Math.max(2, Number(res.headers.get("retry-after") || "4")) + 1;
+      console.warn(`[${new URL(url).host}] Rate limited (429), sleeping ${retry}s...`);
+      if (Date.now() + retry * 1000 >= deadline) return null;
       await sleep(retry * 1000);
       continue;
     }
@@ -74,7 +125,11 @@ async function riotGet(url) {
       throw new Error(`Riot API auth error (${res.status}). Check RIOT_API_KEY.`);
     }
     if (!res.ok) return null;
-    return res.json();
+    try {
+      return await res.json();
+    } catch {
+      return null;
+    }
   }
   return null;
 }
@@ -102,89 +157,165 @@ async function loadDDragonInfo() {
   return { ddragonVersion, patch: majorMinorPatch(ddragonVersion), legendarySet };
 }
 
-async function collectRegion(platform, maxForRegion, patch, existingSeenIds) {
+function shuffleInPlace(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+}
+
+async function collectRegion(platform, maxForRegion, patch, existingSeenIds, deadline) {
   const regional = platformToRegional(platform);
+  const startTimeSec = Math.floor(Date.now() / 1000) - 14 * 86400;
+  const regionStart = Date.now();
   const queuedSet = new Set();
-  const puuidQueue = [];
-  const seenIds = new Set(existingSeenIds);
+  const activePuuids = [];
+  const seedPuuids = [];
+  const regionSeen = new Set(); // Local visited tracker so we never clone 250k existingSeenIds per region
   const collected = [];
   const skippedIds = [];
+  let assignedCount = 0;
+  let timelineCount = 0;
+  let lastLoggedAt = 0;
 
-  const enqueue = (p) => {
-    if (typeof p === "string" && p.length > 0 && !queuedSet.has(p) && puuidQueue.length < 250) {
+  const enqueueSeed = (p) => {
+    if (typeof p === "string" && p.length > 0 && !queuedSet.has(p) && queuedSet.size < 3000) {
       queuedSet.add(p);
-      puuidQueue.push(p);
+      seedPuuids.push(p);
     }
   };
 
-  for (const tier of TIERS) {
-    if (puuidQueue.length >= 120) break;
-    const page = 1 + (Math.floor(Date.now() / 1_800_000) % 10);
+  const enqueueActive = (p) => {
+    if (typeof p === "string" && p.length > 0 && !queuedSet.has(p) && queuedSet.size < 3000) {
+      queuedSet.add(p);
+      activePuuids.push(p);
+    }
+  };
+
+  // Seed across rotating divisions/pages for Emerald+, Diamond+, and Master+
+  const divisions = ["I", "II", "III", "IV"];
+  const slot = Math.floor(Date.now() / 1_800_000);
+  for (let tIdx = 0; tIdx < TIERS.length; tIdx++) {
+    if (Date.now() >= deadline) break;
+    const tier = TIERS[tIdx];
+    const div = divisions[(slot + tIdx) % divisions.length];
+    const page = 1 + ((slot + tIdx) % 8);
     const leagueUrl =
       tier === "MASTER" || tier === "GRANDMASTER" || tier === "CHALLENGER"
         ? `https://${platform}.api.riotgames.com/lol/league/v4/masterleagues/by-queue/RANKED_SOLO_5x5`
-        : `https://${platform}.api.riotgames.com/lol/league/v4/entries/RANKED_SOLO_5x5/${tier}/I?page=${page}`;
+        : `https://${platform}.api.riotgames.com/lol/league/v4/entries/RANKED_SOLO_5x5/${tier}/${div}?page=${page}`;
 
-    const leagueData = await riotGet(leagueUrl);
+    const leagueData = await riotGet(leagueUrl, deadline);
     const entries = (Array.isArray(leagueData) ? leagueData : leagueData?.entries || []).slice();
-    for (let i = entries.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [entries[i], entries[j]] = [entries[j], entries[i]];
-    }
-    for (const e of entries.slice(0, 40)) {
-      enqueue(e?.puuid);
+    shuffleInPlace(entries);
+    for (const e of entries.slice(0, 35)) {
+      enqueueSeed(e?.puuid);
     }
   }
 
-  let qIdx = 0;
-  while (qIdx < puuidQueue.length && collected.length < maxForRegion) {
-    const puuid = puuidQueue[qIdx++];
-    const idsUrl = `https://${regional}.api.riotgames.com/lol/match/v5/matches/by-puuid/${puuid}/ids?queue=420&count=8`;
-    const matchIds = await riotGet(idsUrl);
-    if (!Array.isArray(matchIds)) continue;
+  let activeIdx = 0;
+  let seedIdx = 0;
+  while (collected.length < maxForRegion && Date.now() < deadline) {
+    let puuid = null;
+    if (activeIdx < activePuuids.length) {
+      puuid = activePuuids[activeIdx++];
+    } else if (seedIdx < seedPuuids.length) {
+      puuid = seedPuuids[seedIdx++];
+    } else {
+      break;
+    }
 
+    const idsUrl = `https://${regional}.api.riotgames.com/lol/match/v5/matches/by-puuid/${puuid}/ids?queue=420&startTime=${startTimeSec}&count=100`;
+    const matchIds = await riotGet(idsUrl, deadline);
+    if (!Array.isArray(matchIds) || matchIds.length === 0) continue;
+
+    // Filter unseen IDs while preserving Riot's newest-first ordering
+    const candidateIds = [];
     for (const matchId of matchIds) {
-      if (collected.length >= maxForRegion) break;
-      if (seenIds.has(matchId)) continue;
-      seenIds.add(matchId);
+      if (existingSeenIds.has(matchId) || regionSeen.has(matchId)) continue;
+      regionSeen.add(matchId);
+      candidateIds.push(matchId);
+    }
 
-      const matchJson = await riotGet(
-        `https://${regional}.api.riotgames.com/lol/match/v5/matches/${matchId}`
+    let hitOldPatch = false;
+    for (let i = 0; i < candidateIds.length; i += CONCURRENCY_PER_REGION) {
+      if (collected.length >= maxForRegion || Date.now() >= deadline || hitOldPatch) break;
+      const chunk = candidateIds.slice(i, i + CONCURRENCY_PER_REGION);
+
+      const batchResults = await Promise.all(
+        chunk.map(async (matchId) => {
+          const matchJson = await riotGet(
+            `https://${regional}.api.riotgames.com/lol/match/v5/matches/${matchId}`,
+            deadline
+          );
+          if (!matchJson) return { matchId, status: "empty" };
+
+          const gv = matchJson?.info?.gameVersion || "";
+          if (gv && majorMinorPatch(gv) !== patch) {
+            return { matchId, status: "old_patch" };
+          }
+
+          const dur = Number(matchJson?.info?.gameDuration || 0);
+          if (dur > 0 && dur < 300) {
+            return { matchId, status: "short" };
+          }
+
+          const needTimeline = assignedCount % TIMELINE_EVERY_N === 0;
+          assignedCount += 1;
+          let timelineJson = null;
+          if (needTimeline && Date.now() < deadline) {
+            timelineJson = await riotGet(
+              `https://${regional}.api.riotgames.com/lol/match/v5/matches/${matchId}/timeline`,
+              deadline
+            );
+          }
+
+          return { matchId, status: "ok", matchJson, timelineJson };
+        })
       );
-      if (!matchJson) continue;
 
-      const gv = matchJson?.info?.gameVersion || "";
-      const dur = Number(matchJson?.info?.gameDuration || 0);
-      if ((gv && majorMinorPatch(gv) !== patch) || (dur > 0 && dur < 300)) {
-        skippedIds.push(matchId);
-        continue;
+      for (const item of batchResults) {
+        if (item.status === "old_patch") {
+          hitOldPatch = true;
+          skippedIds.push(item.matchId);
+        } else if (item.status === "short") {
+          skippedIds.push(item.matchId);
+        } else if (item.status === "ok") {
+          for (const p of item.matchJson?.info?.participants || []) {
+            enqueueActive(p?.puuid);
+          }
+          if (item.timelineJson) timelineCount += 1;
+          collected.push({
+            matchId: item.matchId,
+            matchJson: item.matchJson,
+            timelineJson: item.timelineJson,
+          });
+        }
       }
 
-      for (const p of matchJson?.info?.participants || []) {
-        enqueue(p?.puuid);
-      }
-
-      // Hybrid fast pass: fetch /timeline on every 2nd match (exact buy/skill order + 2x rune/item volume!)
-      let timelineJson = null;
-      if (collected.length % 2 === 0) {
-        timelineJson = await riotGet(
-          `https://${regional}.api.riotgames.com/lol/match/v5/matches/${matchId}/timeline`
+      if (collected.length - lastLoggedAt >= 50) {
+        lastLoggedAt = collected.length;
+        const elapsedMin = ((Date.now() - regionStart) / 60_000).toFixed(1);
+        console.log(
+          `[${platform}] ${collected.length} matches (timeline: ${timelineCount}, skipped: ${skippedIds.length}, elapsed: ${elapsedMin}m)`
         );
       }
-
-      collected.push({ matchId, matchJson, timelineJson });
-      if (collected.length % 15 === 0 || collected.length === maxForRegion) {
-        console.log(`[${platform}] Collected ${collected.length}/${maxForRegion} matches`);
-      }
     }
   }
 
-  return { platform, collected, skippedIds };
+  const elapsedMin = ((Date.now() - regionStart) / 60_000).toFixed(1);
+  console.log(
+    `[${platform}] Finished: ${collected.length} matches (timeline: ${timelineCount}, skipped: ${skippedIds.length}, elapsed: ${elapsedMin}m)`
+  );
+  return { platform, collected, skippedIds, timelineCount };
 }
 
 async function main() {
   const { ddragonVersion, patch, legendarySet } = await loadDDragonInfo();
-  console.log(`Patch ${patch} (DDragon ${ddragonVersion}) • ${legendarySet.size} legendary items`);
+  const deadline = Date.now() + MAX_RUNTIME_MINUTES * 60_000;
+  console.log(
+    `Patch ${patch} (DDragon ${ddragonVersion}) • ${legendarySet.size} legendary items • regions=${REGIONS.join(",")} • target=${MAX_MATCHES} • budget=${MAX_RUNTIME_MINUTES}m • timeline=1/${TIMELINE_EVERY_N} • limit=${RATE_LIMIT_PER_2MIN}/2m per cluster`
+  );
 
   const statePath = path.resolve("state/raw-state.json");
   let state = createEmptyState(patch);
@@ -202,26 +333,30 @@ async function main() {
     }
   }
 
-  const maxPerRegion = Math.max(15, Math.ceil(MAX_MATCHES / Math.max(1, REGIONS.length)));
-  const existingSeenIds = new Set(state.seenMatchIds);
+  const seenSet = new Set(state.seenMatchIds || []);
+  const maxPerRegion = Math.max(20, Math.ceil(MAX_MATCHES / Math.max(1, REGIONS.length)));
   const results = await Promise.all(
-    REGIONS.map((platform) => collectRegion(platform, maxPerRegion, patch, existingSeenIds))
+    REGIONS.map((platform) => collectRegion(platform, maxPerRegion, patch, seenSet, deadline))
   );
 
   let processedThisRun = 0;
+  let timelineThisRun = 0;
   for (const res of results) {
+    timelineThisRun += res.timelineCount;
     for (const id of res.skippedIds) {
-      state.seenMatchIds.push(id);
+      if (!seenSet.has(id)) {
+        seenSet.add(id);
+        state.seenMatchIds.push(id);
+      }
     }
     for (const item of res.collected) {
       const before = state.totalMatches;
-      state = mergeMatchIntoState(state, item.matchJson, item.timelineJson, patch, legendarySet);
+      state = mergeMatchIntoState(state, item.matchJson, item.timelineJson, patch, legendarySet, seenSet);
       if (state.totalMatches > before) processedThisRun += 1;
     }
   }
-  if (state.seenMatchIds.length > 50000) {
-    state.seenMatchIds = state.seenMatchIds.slice(-50000);
-  }
+
+  state = pruneStateForStorage(state);
 
   fs.mkdirSync(path.resolve("state"), { recursive: true });
   fs.mkdirSync(path.resolve("public"), { recursive: true });
@@ -237,6 +372,8 @@ async function main() {
         ddragonVersion: feed.ddragonVersion,
         generatedAt: feed.generatedAt,
         totalMatchesAnalyzed: feed.totalMatchesAnalyzed,
+        matchesAddedLastRun: processedThisRun,
+        timelineMatchesLastRun: timelineThisRun,
         championRolesCount: Object.keys(feed.builds).length,
       },
       null,
@@ -245,7 +382,7 @@ async function main() {
   );
 
   console.log(
-    `Done: ${processedThisRun} new matches, ${state.totalMatches} total on patch ${patch}, ${Object.keys(feed.builds).length} champion/role builds written to public/meta-builds.json.`
+    `Done: +${processedThisRun} new matches (${timelineThisRun} timelines), ${state.totalMatches} total on patch ${patch} (${state.totalMatches * 10} champion-games), ${Object.keys(feed.builds).length} champion/role builds written.`
   );
 }
 

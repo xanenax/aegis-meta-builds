@@ -1,5 +1,6 @@
 export const KNOWN_BOOTS = new Set([3006, 3009, 3010, 3020, 3047, 3111, 3117, 3158]);
 export const VALID_ROLES = new Set(["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"]);
+export const MAX_SEEN_MATCH_IDS = 250_000;
 const ROLE_DEFAULT_STARTER = {
   TOP: [1054, 2003, 3340],
   JUNGLE: [1102, 2003, 3340],
@@ -122,6 +123,7 @@ export function padSkillOrderTo18(order, priority) {
 }
 
 function ensureSlotStats(bucket) {
+  const hasLegacyItems = bucket.items && Object.keys(bucket.items).length > 0;
   if (!bucket.slotStats) {
     const ss = {
       starters: {},
@@ -131,11 +133,13 @@ function ensureSlotStats(bucket) {
       slot3Plus: {},
       allLegendaries: {},
     };
+    let legacyTimelineGames = 0;
     // Backfill from legacy bucket.items so older cached matches are never lost
     for (const legacy of Object.values(bucket.items || {})) {
       const g = Number(legacy?.games || 0);
       const w = Number(legacy?.wins || 0);
       if (g <= 0) continue;
+      legacyTimelineGames += g;
       const addWeighted = (map, key, payload) => {
         const cur = map[key] || { ...payload, games: 0, wins: 0 };
         cur.games += g;
@@ -159,18 +163,38 @@ function ensureSlotStats(bucket) {
       }
     }
     bucket.slotStats = ss;
-  } else if (!bucket.slotStats.slot2) {
-    bucket.slotStats.slot2 = {};
-    for (const legacy of Object.values(bucket.items || {})) {
-      const g = Number(legacy?.games || 0);
-      const w = Number(legacy?.wins || 0);
-      const c1 = legacy?.coreItems?.[1];
-      if (g > 0 && c1) {
-        const cur = bucket.slotStats.slot2[String(c1)] || { id: c1, games: 0, wins: 0 };
-        cur.games += g;
-        cur.wins += w;
-        bucket.slotStats.slot2[String(c1)] = cur;
+    if (bucket.timelineGames === undefined) {
+      bucket.timelineGames = legacyTimelineGames;
+    }
+    if (hasLegacyItems) {
+      bucket.items = {};
+    }
+  } else {
+    if (!bucket.slotStats.slot2) {
+      bucket.slotStats.slot2 = {};
+      for (const legacy of Object.values(bucket.items || {})) {
+        const g = Number(legacy?.games || 0);
+        const w = Number(legacy?.wins || 0);
+        const c1 = legacy?.coreItems?.[1];
+        if (g > 0 && c1) {
+          const cur = bucket.slotStats.slot2[String(c1)] || { id: c1, games: 0, wins: 0 };
+          cur.games += g;
+          cur.wins += w;
+          bucket.slotStats.slot2[String(c1)] = cur;
+        }
       }
+    }
+    if ("corePairs" in bucket.slotStats) {
+      delete bucket.slotStats.corePairs;
+    }
+    if (bucket.timelineGames === undefined) {
+      bucket.timelineGames = Object.values(bucket.slotStats.slot1 || {}).reduce(
+        (sum, entry) => sum + Number(entry?.games || 0),
+        0
+      );
+    }
+    if (hasLegacyItems) {
+      bucket.items = {};
     }
   }
   return bucket.slotStats;
@@ -251,16 +275,25 @@ export function createEmptyState(patch) {
 /**
  * Incrementally merges a single match + timeline into state.
  * Automatically resets state if a new major.minor patch is encountered.
+ * Accepts an optional `seenSet` (Set) for O(1) duplicate checks at high scale.
  */
-export function mergeMatchIntoState(state, matchJson, timelineJson, currentPatch, legendarySet) {
+export function mergeMatchIntoState(
+  state,
+  matchJson,
+  timelineJson,
+  currentPatch,
+  legendarySet,
+  seenSet = null
+) {
   const targetPatch = majorMinorPatch(currentPatch);
   if (state.patch && majorMinorPatch(state.patch) !== targetPatch) {
     state = createEmptyState(targetPatch);
+    if (seenSet) seenSet.clear();
   }
   state.patch = targetPatch;
 
   const matchId = matchJson?.metadata?.matchId;
-  if (matchId && state.seenMatchIds.includes(matchId)) {
+  if (matchId && (seenSet ? seenSet.has(matchId) : state.seenMatchIds.includes(matchId))) {
     return state;
   }
 
@@ -271,7 +304,10 @@ export function mergeMatchIntoState(state, matchJson, timelineJson, currentPatch
 
   const duration = Number(matchJson?.info?.gameDuration || 0);
   if (duration > 0 && duration < 300) {
-    if (matchId) state.seenMatchIds.push(matchId);
+    if (matchId) {
+      state.seenMatchIds.push(matchId);
+      seenSet?.add(matchId);
+    }
     return state;
   }
 
@@ -300,6 +336,7 @@ export function mergeMatchIntoState(state, matchJson, timelineJson, currentPatch
         championId,
         role: rawRole,
         totalGames: 0,
+        timelineGames: 0,
         runes: {},
         items: {},
         skills: {},
@@ -307,7 +344,7 @@ export function mergeMatchIntoState(state, matchJson, timelineJson, currentPatch
           starters: {},
           boots: {},
           slot1: {},
-          corePairs: {},
+          slot2: {},
           slot3Plus: {},
           allLegendaries: {},
         },
@@ -330,23 +367,10 @@ export function mergeMatchIntoState(state, matchJson, timelineJson, currentPatch
     // 2. Items (exact chronological purchase order when timeline present, else final-inventory fast pass)
     const tlItems = itemsByPid.get(pid);
     if (tlItems && tlItems.legendaries.length > 0) {
-      const coreItems = tlItems.legendaries.slice(0, 3);
-      const situationalItems = tlItems.legendaries.slice(3, 7);
       const starterItems = tlItems.starter.length > 0 ? tlItems.starter : ROLE_DEFAULT_STARTER[rawRole];
       const boots = tlItems.boots;
-      const iKey = `${boots.join(",")}|${coreItems.join(",")}`;
-      const cur = bucket.items[iKey] || {
-        starterItems,
-        boots,
-        coreItems,
-        situationalItems,
-        games: 0,
-        wins: 0,
-      };
-      cur.games += 1;
-      if (win) cur.wins += 1;
-      bucket.items[iKey] = cur;
 
+      bucket.timelineGames = (bucket.timelineGames || 0) + 1;
       bumpCounter(ss.starters, starterItems.join(","), { items: starterItems }, win);
       for (const bId of boots.slice(0, 1)) {
         bumpCounter(ss.boots, String(bId), { id: bId }, win);
@@ -364,7 +388,7 @@ export function mergeMatchIntoState(state, matchJson, timelineJson, currentPatch
         bumpCounter(ss.allLegendaries, String(id), { id }, win);
       }
     } else if (!hasTimeline) {
-      // Match-only fast pass: doubles rune & item sample speed at half the Riot API calls
+      // Match-only fast pass: massively expands rune, boots & legendary sample volume at 1 API call/match
       const seenItems = new Set();
       let bootFound = false;
       for (let slot = 0; slot <= 5; slot++) {
@@ -395,8 +419,55 @@ export function mergeMatchIntoState(state, matchJson, timelineJson, currentPatch
   state.totalMatches += 1;
   if (matchId) {
     state.seenMatchIds.push(matchId);
-    if (state.seenMatchIds.length > 50000) {
-      state.seenMatchIds = state.seenMatchIds.slice(-50000);
+    seenSet?.add(matchId);
+    if (state.seenMatchIds.length > MAX_SEEN_MATCH_IDS + 10_000) {
+      state.seenMatchIds = state.seenMatchIds.slice(-MAX_SEEN_MATCH_IDS);
+    }
+  }
+  return state;
+}
+
+/**
+ * Deduplicates and bounds state storage so `raw-state.json` stays compact
+ * even after hundreds of thousands of matches on a single patch.
+ */
+export function pruneStateForStorage(state) {
+  if (Array.isArray(state.seenMatchIds)) {
+    const dedup = new Set();
+    const kept = [];
+    for (let i = state.seenMatchIds.length - 1; i >= 0; i--) {
+      const id = state.seenMatchIds[i];
+      if (!id || dedup.has(id)) continue;
+      dedup.add(id);
+      kept.push(id);
+      if (kept.length >= MAX_SEEN_MATCH_IDS) break;
+    }
+    kept.reverse();
+    state.seenMatchIds = kept;
+  } else {
+    state.seenMatchIds = [];
+  }
+
+  for (const bucket of Object.values(state.buckets || {})) {
+    ensureSlotStats(bucket);
+    bucket.items = {};
+    if (bucket.slotStats && "corePairs" in bucket.slotStats) {
+      delete bucket.slotStats.corePairs;
+    }
+    const runeEntries = Object.entries(bucket.runes || {});
+    if (runeEntries.length > 250) {
+      const keepKeys = new Set();
+      const byGames = [...runeEntries].sort((a, b) => b[1].games - a[1].games);
+      for (const [k] of byGames.slice(0, 100)) keepKeys.add(k);
+      const byWilson = [...runeEntries].sort(
+        (a, b) =>
+          wilsonLowerBound(b[1].wins, b[1].games) - wilsonLowerBound(a[1].wins, a[1].games) ||
+          b[1].games - a[1].games
+      );
+      for (const [k] of byWilson.slice(0, 100)) keepKeys.add(k);
+      const nextRunes = {};
+      for (const k of keepKeys) nextRunes[k] = bucket.runes[k];
+      bucket.runes = nextRunes;
     }
   }
   return state;
@@ -446,6 +517,14 @@ function compileSlotItems(bucket, mode) {
   if (slot1Sorted.length === 0 && allSorted.length === 0) return null;
 
   const total = Math.max(1, bucket.totalGames);
+  const timelineTotal = Math.max(
+    0,
+    bucket.timelineGames ||
+      Object.values(ss.slot1 || {}).reduce((sum, entry) => sum + Number(entry?.games || 0), 0)
+  );
+  const useTimelineSlots = slot1Sorted.length > 0 && timelineTotal >= 1;
+  const useTimelineDenom = slot1Sorted.length > 0 && timelineTotal >= 3;
+
   const starterItems =
     startersSorted[0]?.items || ROLE_DEFAULT_STARTER[bucket.role] || [1055, 2003, 3340];
 
@@ -456,7 +535,7 @@ function compileSlotItems(bucket, mode) {
   }
 
   // True per-slot core selection (matches Blitz / OP.GG / Lolalytics statistical aggregation)
-  const core1Entry = slot1Sorted[0] || allSorted[0];
+  const core1Entry = useTimelineSlots ? slot1Sorted[0] : allSorted[0];
   const core2Entry =
     slot2Sorted.find((x) => x.id !== core1Entry?.id) ||
     allSorted.find((x) => x.id !== core1Entry?.id);
@@ -467,6 +546,7 @@ function compileSlotItems(bucket, mode) {
 
   const coreGames = core1Entry?.games || 0;
   const coreWins = core1Entry?.wins || 0;
+  const pickDenom = useTimelineDenom ? Math.max(1, timelineTotal) : total;
 
   const popularItems = [];
   for (const entry of slot3Sorted) {
@@ -507,7 +587,7 @@ function compileSlotItems(bucket, mode) {
     games: coreGames,
     wins: coreWins,
     winrate: round1((coreWins / Math.max(1, coreGames)) * 100),
-    pickrate: round1((coreGames / total) * 100),
+    pickrate: round1((coreGames / pickDenom) * 100),
   };
 }
 
@@ -532,6 +612,7 @@ export function compileMetaFeed(state, ddragonVersion) {
       role: b.role,
       patch: ddragonVersion,
       totalGames: b.totalGames,
+      timelineGames: b.timelineGames || 0,
       mostPopularRunes: withRates(pickMostPopular(b.runes), b.totalGames),
       highestWinrateRunes: withRates(pickHighestWinrate(b.runes), b.totalGames),
       mostPopularItems: mpSlot || withRates(pickMostPopular(b.items), b.totalGames),

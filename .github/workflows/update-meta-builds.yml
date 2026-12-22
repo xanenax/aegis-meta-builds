@@ -17,6 +17,7 @@ concurrency:
 jobs:
   build-meta-feed:
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -39,9 +40,12 @@ jobs:
           RIOT_API_KEY: ${{ secrets.RIOT_API_KEY }}
           RIOT_REGIONS: euw1,kr,na1,oc1
           RIOT_TIERS: EMERALD,DIAMOND,MASTER
-          MAX_MATCHES_PER_RUN: "560"
-          RATE_LIMIT_PER_SEC: "15"
-          RATE_LIMIT_PER_2MIN: "85"
+          MAX_MATCHES_PER_RUN: "5000"
+          MAX_RUNTIME_MINUTES: "25"
+          TIMELINE_EVERY_N: "6"
+          RATE_LIMIT_PER_SEC: "16"
+          RATE_LIMIT_PER_2MIN: "94"
+          CONCURRENCY_PER_REGION: "4"
         run: node src/collector.mjs
 
       - name: Upload GitHub Pages artifact

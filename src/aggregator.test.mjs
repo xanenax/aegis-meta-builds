@@ -5,6 +5,7 @@ import {
   createEmptyState,
   extractTimelineData,
   mergeMatchIntoState,
+  pruneStateForStorage,
   wilsonLowerBound,
 } from "./aggregator.mjs";
 
@@ -168,4 +169,88 @@ test("supports hybrid match-only fast pass and legacy slotStats backfill", () =>
   assert.deepEqual(yi.mostPopularItems.coreItems.slice(0, 2), [3153, 3124]);
   assert.equal(yi.mostPopularItems.games, 5);
   assert.ok(yi.mostPopularItems.boots.includes(3006));
+});
+
+test("seenSet O(1) dedup prevents double counting and timelineGames yields accurate pickrate", () => {
+  let state = createEmptyState("16.24");
+  const seenSet = new Set();
+
+  // 3 timeline matches all building 3153 first
+  for (let i = 1; i <= 3; i++) {
+    state = mergeMatchIntoState(
+      state,
+      makeMatch(`EUW1_TL_${i}`, "16.24.1", true),
+      makeTimeline([3153, 3124, 6672]),
+      "16.24",
+      LEGENDARY,
+      seenSet
+    );
+  }
+  // Duplicate match should be ignored via seenSet
+  state = mergeMatchIntoState(
+    state,
+    makeMatch("EUW1_TL_1", "16.24.1", true),
+    makeTimeline([3153, 3124, 6672]),
+    "16.24",
+    LEGENDARY,
+    seenSet
+  );
+  // 15 match-only fast-pass matches (1-in-6 hybrid ratio)
+  for (let i = 1; i <= 15; i++) {
+    const m = makeMatch(`EUW1_FAST_${i}`, "16.24.1", i % 2 === 0);
+    m.info.participants[0].item0 = 3153;
+    m.info.participants[0].item1 = 3124;
+    m.info.participants[0].item2 = 3006;
+    state = mergeMatchIntoState(state, m, null, "16.24", LEGENDARY, seenSet);
+  }
+
+  const feed = compileMetaFeed(state, "16.24.1");
+  const yi = feed.builds["11:JUNGLE"];
+  assert.equal(state.totalMatches, 18);
+  assert.equal(yi.totalGames, 18);
+  assert.equal(yi.timelineGames, 3);
+  assert.equal(yi.mostPopularItems.games, 3);
+  assert.equal(yi.mostPopularItems.pickrate, 100);
+  assert.deepEqual(state.buckets["11:JUNGLE"].items, {});
+});
+
+test("pruneStateForStorage backfills/clears legacy items, dedups seenMatchIds, and caps rune noise", () => {
+  const state = createEmptyState("16.24");
+  state.seenMatchIds = ["M1", "M2", "M1", "M3", "M2"];
+  const runes = {};
+  for (let i = 0; i < 320; i++) {
+    runes[`8000:8300:${i}`] = {
+      primaryStyleId: 8000,
+      subStyleId: 8300,
+      selectedPerkIds: [8008, 9111, 9104, 8014, 8304, 8347, 5005, 5008, 5001],
+      games: i < 50 ? 100 - i : 1,
+      wins: i < 50 ? 55 : i % 2,
+    };
+  }
+  state.buckets["11:JUNGLE"] = {
+    championId: 11,
+    role: "JUNGLE",
+    totalGames: 20,
+    runes,
+    items: {
+      "3006|3153,3124,6672": {
+        starterItems: [1102, 2003, 3340],
+        boots: [3006],
+        coreItems: [3153, 3124, 6672],
+        situationalItems: [3091],
+        games: 5,
+        wins: 3,
+      },
+    },
+    skills: {},
+  };
+
+  pruneStateForStorage(state);
+  assert.deepEqual(state.seenMatchIds, ["M1", "M3", "M2"]);
+  const b = state.buckets["11:JUNGLE"];
+  assert.deepEqual(b.items, {});
+  assert.equal(b.timelineGames, 5);
+  assert.ok(b.slotStats.slot1["3153"].games === 5);
+  assert.ok(Object.keys(b.runes).length <= 200);
+  assert.ok("8000:8300:0" in b.runes);
 });
