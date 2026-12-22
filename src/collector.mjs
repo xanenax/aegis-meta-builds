@@ -34,9 +34,16 @@ function platformToRegional(platform) {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const timestamps = [];
+// Per-host sliding-window limiters: europe, americas, and asia each have independent 100/2min buckets.
+const hostTimestamps = new Map();
 
-async function acquireRateSlot() {
+async function acquireRateSlot(url) {
+  const host = new URL(url).host;
+  let timestamps = hostTimestamps.get(host);
+  if (!timestamps) {
+    timestamps = [];
+    hostTimestamps.set(host, timestamps);
+  }
   while (true) {
     const now = Date.now();
     while (timestamps.length > 0 && now - timestamps[0] > 120_000) {
@@ -53,7 +60,7 @@ async function acquireRateSlot() {
 
 async function riotGet(url) {
   for (let attempt = 0; attempt < 3; attempt++) {
-    await acquireRateSlot();
+    await acquireRateSlot(url);
     const res = await fetch(url, {
       headers: { "X-Riot-Token": API_KEY },
     });
@@ -95,6 +102,83 @@ async function loadDDragonInfo() {
   return { ddragonVersion, patch: majorMinorPatch(ddragonVersion), legendarySet };
 }
 
+async function collectRegion(platform, maxForRegion, patch, existingSeenIds) {
+  const regional = platformToRegional(platform);
+  const queuedSet = new Set();
+  const puuidQueue = [];
+  const seenIds = new Set(existingSeenIds);
+  const collected = [];
+  const skippedIds = [];
+
+  const enqueue = (p) => {
+    if (typeof p === "string" && p.length > 0 && !queuedSet.has(p) && puuidQueue.length < 250) {
+      queuedSet.add(p);
+      puuidQueue.push(p);
+    }
+  };
+
+  for (const tier of TIERS) {
+    if (puuidQueue.length >= 120) break;
+    const page = 1 + (Math.floor(Date.now() / 1_800_000) % 10);
+    const leagueUrl =
+      tier === "MASTER" || tier === "GRANDMASTER" || tier === "CHALLENGER"
+        ? `https://${platform}.api.riotgames.com/lol/league/v4/masterleagues/by-queue/RANKED_SOLO_5x5`
+        : `https://${platform}.api.riotgames.com/lol/league/v4/entries/RANKED_SOLO_5x5/${tier}/I?page=${page}`;
+
+    const leagueData = await riotGet(leagueUrl);
+    const entries = (Array.isArray(leagueData) ? leagueData : leagueData?.entries || []).slice();
+    for (let i = entries.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [entries[i], entries[j]] = [entries[j], entries[i]];
+    }
+    for (const e of entries.slice(0, 40)) {
+      enqueue(e?.puuid);
+    }
+  }
+
+  let qIdx = 0;
+  while (qIdx < puuidQueue.length && collected.length < maxForRegion) {
+    const puuid = puuidQueue[qIdx++];
+    const idsUrl = `https://${regional}.api.riotgames.com/lol/match/v5/matches/by-puuid/${puuid}/ids?queue=420&count=8`;
+    const matchIds = await riotGet(idsUrl);
+    if (!Array.isArray(matchIds)) continue;
+
+    for (const matchId of matchIds) {
+      if (collected.length >= maxForRegion) break;
+      if (seenIds.has(matchId)) continue;
+      seenIds.add(matchId);
+
+      const matchJson = await riotGet(
+        `https://${regional}.api.riotgames.com/lol/match/v5/matches/${matchId}`
+      );
+      if (!matchJson) continue;
+
+      const gv = matchJson?.info?.gameVersion || "";
+      const dur = Number(matchJson?.info?.gameDuration || 0);
+      if ((gv && majorMinorPatch(gv) !== patch) || (dur > 0 && dur < 300)) {
+        skippedIds.push(matchId);
+        continue;
+      }
+
+      for (const p of matchJson?.info?.participants || []) {
+        enqueue(p?.puuid);
+      }
+
+      const timelineJson = await riotGet(
+        `https://${regional}.api.riotgames.com/lol/match/v5/matches/${matchId}/timeline`
+      );
+      if (!timelineJson) continue;
+
+      collected.push({ matchId, matchJson, timelineJson });
+      if (collected.length % 10 === 0 || collected.length === maxForRegion) {
+        console.log(`[${platform}] Collected ${collected.length}/${maxForRegion} matches`);
+      }
+    }
+  }
+
+  return { platform, collected, skippedIds };
+}
+
 async function main() {
   const { ddragonVersion, patch, legendarySet } = await loadDDragonInfo();
   console.log(`Patch ${patch} (DDragon ${ddragonVersion}) • ${legendarySet.size} legendary items`);
@@ -115,93 +199,25 @@ async function main() {
     }
   }
 
-  let processedThisRun = 0;
   const maxPerRegion = Math.max(15, Math.ceil(MAX_MATCHES / Math.max(1, REGIONS.length)));
-  for (const platform of REGIONS) {
-    if (processedThisRun >= MAX_MATCHES) break;
-    const regional = platformToRegional(platform);
-    const regionStart = processedThisRun;
-    const queuedSet = new Set();
-    const puuidQueue = [];
-    const seenIds = new Set(state.seenMatchIds);
+  const existingSeenIds = new Set(state.seenMatchIds);
+  const results = await Promise.all(
+    REGIONS.map((platform) => collectRegion(platform, maxPerRegion, patch, existingSeenIds))
+  );
 
-    const enqueue = (p) => {
-      if (typeof p === "string" && p.length > 0 && !queuedSet.has(p) && puuidQueue.length < 150) {
-        queuedSet.add(p);
-        puuidQueue.push(p);
-      }
-    };
-
-    // Seed high-elo PUUIDs from shuffled league-v4 tiers
-    for (const tier of TIERS) {
-      if (puuidQueue.length >= 90) break;
-      const page = 1 + (Math.floor(Date.now() / 3_600_000) % 5);
-      const leagueUrl =
-        tier === "MASTER" || tier === "GRANDMASTER" || tier === "CHALLENGER"
-          ? `https://${platform}.api.riotgames.com/lol/league/v4/masterleagues/by-queue/RANKED_SOLO_5x5`
-          : `https://${platform}.api.riotgames.com/lol/league/v4/entries/RANKED_SOLO_5x5/${tier}/I?page=${page}`;
-
-      const leagueData = await riotGet(leagueUrl);
-      const entries = (Array.isArray(leagueData) ? leagueData : leagueData?.entries || []).slice();
-      for (let i = entries.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [entries[i], entries[j]] = [entries[j], entries[i]];
-      }
-      for (const e of entries.slice(0, 30)) {
-        enqueue(e?.puuid);
-      }
+  let processedThisRun = 0;
+  for (const res of results) {
+    for (const id of res.skippedIds) {
+      state.seenMatchIds.push(id);
     }
-
-    // Recursive participant crawl (same architecture used by Lolalytics / U.GG)
-    let qIdx = 0;
-    while (
-      qIdx < puuidQueue.length &&
-      processedThisRun < MAX_MATCHES &&
-      processedThisRun - regionStart < maxPerRegion
-    ) {
-      const puuid = puuidQueue[qIdx++];
-      const idsUrl = `https://${regional}.api.riotgames.com/lol/match/v5/matches/by-puuid/${puuid}/ids?queue=420&count=5`;
-      const matchIds = await riotGet(idsUrl);
-      if (!Array.isArray(matchIds)) continue;
-
-      for (const matchId of matchIds) {
-        if (processedThisRun >= MAX_MATCHES || processedThisRun - regionStart >= maxPerRegion) {
-          break;
-        }
-        if (seenIds.has(matchId)) continue;
-        seenIds.add(matchId);
-
-        const matchJson = await riotGet(
-          `https://${regional}.api.riotgames.com/lol/match/v5/matches/${matchId}`
-        );
-        if (!matchJson) continue;
-
-        // Filter patch & remakes BEFORE spending an extra API call on /timeline
-        const gv = matchJson?.info?.gameVersion || "";
-        const dur = Number(matchJson?.info?.gameDuration || 0);
-        if ((gv && majorMinorPatch(gv) !== patch) || (dur > 0 && dur < 300)) {
-          state.seenMatchIds.push(matchId);
-          continue;
-        }
-
-        // Enqueue fellow participants from valid high-elo matches
-        for (const p of matchJson?.info?.participants || []) {
-          enqueue(p?.puuid);
-        }
-
-        const timelineJson = await riotGet(
-          `https://${regional}.api.riotgames.com/lol/match/v5/matches/${matchId}/timeline`
-        );
-        if (!timelineJson) continue;
-
-        const before = state.totalMatches;
-        state = mergeMatchIntoState(state, matchJson, timelineJson, patch, legendarySet);
-        if (state.totalMatches > before) {
-          processedThisRun += 1;
-          console.log(`[${processedThisRun}/${MAX_MATCHES}] Merged ${matchId} (${platform})`);
-        }
-      }
+    for (const item of res.collected) {
+      const before = state.totalMatches;
+      state = mergeMatchIntoState(state, item.matchJson, item.timelineJson, patch, legendarySet);
+      if (state.totalMatches > before) processedThisRun += 1;
     }
+  }
+  if (state.seenMatchIds.length > 50000) {
+    state.seenMatchIds = state.seenMatchIds.slice(-50000);
   }
 
   fs.mkdirSync(path.resolve("state"), { recursive: true });

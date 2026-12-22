@@ -338,8 +338,8 @@ export function mergeMatchIntoState(state, matchJson, timelineJson, currentPatch
   state.totalMatches += 1;
   if (matchId) {
     state.seenMatchIds.push(matchId);
-    if (state.seenMatchIds.length > 25000) {
-      state.seenMatchIds = state.seenMatchIds.slice(-25000);
+    if (state.seenMatchIds.length > 50000) {
+      state.seenMatchIds = state.seenMatchIds.slice(-50000);
     }
   }
   return state;
