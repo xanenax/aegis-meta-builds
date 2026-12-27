@@ -8,6 +8,8 @@ export const STATE_VERSION = 2;
 export const REGION_SCOPE = "EUW1";
 export const ROLE_SCOPE = "JUNGLE";
 export const KNOWN_BOOTS = new Set([3006, 3009, 3010, 3020, 3047, 3111, 3117, 3158]);
+export const ORACLE_LENS_ID = 3364;
+export const CONTROL_WARD_ID = 2055;
 export const VALID_ROLES = new Set(["JUNGLE"]);
 export const MAX_SEEN_MATCH_IDS = 250_000;
 const ROLE_DEFAULT_STARTER = {
@@ -36,6 +38,31 @@ export function majorMinorPatch(version) {
 
 function round1(val) {
   return Math.round(val * 10) / 10;
+}
+
+function round2(val) {
+  return Math.round(val * 100) / 100;
+}
+
+function bin30Sec(sec) {
+  return String(Math.max(0, Math.min(2400, Math.round(sec / 30) * 30)));
+}
+
+function medianFromHistogram(hist) {
+  if (!hist || typeof hist !== "object") return null;
+  const entries = Object.entries(hist)
+    .map(([k, v]) => [Number(k), Number(v || 0)])
+    .filter(([sec, count]) => Number.isFinite(sec) && count > 0)
+    .sort((a, b) => a[0] - b[0]);
+  const total = entries.reduce((acc, [, c]) => acc + c, 0);
+  if (total <= 0) return null;
+  const mid = total / 2;
+  let cum = 0;
+  for (const [sec, count] of entries) {
+    cum += count;
+    if (cum >= mid) return sec;
+  }
+  return entries[entries.length - 1][0];
 }
 
 export function extractParticipantRunes(participant) {
@@ -213,13 +240,24 @@ function bumpCounter(map, key, payload, win) {
 }
 
 /**
- * Extracts chronological ITEM_PURCHASED buy order (starter, tier-2 boots, legendary 1->2->3+)
+ * Extracts chronological ITEM_PURCHASED buy order (starter, tier-2 boots, legendary 1->2->3+),
+ * Oracle Lens (3364) / Control Ward (2055) purchase timings honoring ITEM_UNDO,
  * and exact Level 1-18 SKILL_LEVEL_UP sequence per participantId from Riot match-v5 timeline.
  */
 export function extractTimelineData(timeline, legendarySet) {
   const itemsByPid = new Map();
   const skillsByPid = new Map();
+  const visionByPid = new Map();
   const frames = timeline?.info?.frames || [];
+
+  const getVision = (pid) => {
+    let v = visionByPid.get(pid);
+    if (!v) {
+      v = { oracleTimes: [], controlWardTimes: [] };
+      visionByPid.set(pid, v);
+    }
+    return v;
+  };
 
   for (const frame of frames) {
     for (const ev of frame?.events || []) {
@@ -230,6 +268,12 @@ export function extractTimelineData(timeline, legendarySet) {
         const itemId = Number(ev.itemId || 0);
         const ts = Number(ev.timestamp || 0);
         if (itemId <= 0) continue;
+
+        if (itemId === ORACLE_LENS_ID) {
+          getVision(pid).oracleTimes.push(Math.max(0, Math.round(ts / 1000)));
+        } else if (itemId === CONTROL_WARD_ID) {
+          getVision(pid).controlWardTimes.push(Math.max(0, Math.round(ts / 1000)));
+        }
 
         let rec = itemsByPid.get(pid);
         if (!rec) {
@@ -251,6 +295,15 @@ export function extractTimelineData(timeline, legendarySet) {
         } else if (legendarySet.has(itemId) && !rec.legendaries.includes(itemId)) {
           rec.legendaries.push(itemId);
         }
+      } else if (ev.type === "ITEM_UNDO") {
+        const beforeId = Number(ev.beforeId || 0);
+        if (beforeId === ORACLE_LENS_ID) {
+          const v = visionByPid.get(pid);
+          if (v && v.oracleTimes.length > 0) v.oracleTimes.pop();
+        } else if (beforeId === CONTROL_WARD_ID) {
+          const v = visionByPid.get(pid);
+          if (v && v.controlWardTimes.length > 0) v.controlWardTimes.pop();
+        }
       } else if (ev.type === "SKILL_LEVEL_UP") {
         const skill =
           ev.skillSlot === 1 ? "Q" : ev.skillSlot === 2 ? "W" : ev.skillSlot === 3 ? "E" : ev.skillSlot === 4 ? "R" : null;
@@ -265,7 +318,16 @@ export function extractTimelineData(timeline, legendarySet) {
     }
   }
 
-  return { itemsByPid, skillsByPid };
+  const normalizedVision = new Map();
+  for (const [pid, v] of visionByPid.entries()) {
+    normalizedVision.set(pid, {
+      firstOracleSec: v.oracleTimes.length > 0 ? v.oracleTimes[0] : null,
+      firstControlWardSec: v.controlWardTimes.length > 0 ? v.controlWardTimes[0] : null,
+      controlWardBuys: v.controlWardTimes.length,
+    });
+  }
+
+  return { itemsByPid, skillsByPid, visionByPid: normalizedVision };
 }
 
 export function createEmptyState(patch) {
@@ -296,12 +358,30 @@ function emptySums() {
   };
 }
 
+function emptyVisionStats() {
+  return {
+    matchGames: 0,
+    controlWardMatchGames: 0,
+    controlWardsBoughtSum: 0,
+    timelineGames: 0,
+    oracleBuyGames: 0,
+    oracleSecSum: 0,
+    oracleBuckets: {},
+    controlWardFirstGames: 0,
+    controlWardFirstSecSum: 0,
+    controlWardFirstBuckets: {},
+  };
+}
+
 function ensureBucketExtras(bucket) {
   if (bucket.wins === undefined) bucket.wins = 0;
   if (!bucket.spells) bucket.spells = {};
   if (!bucket.pets) bucket.pets = {};
   if (!bucket.matchups) bucket.matchups = {};
   if (!bucket.sums) bucket.sums = emptySums();
+  if (!bucket.vision) bucket.vision = emptyVisionStats();
+  if (!bucket.vision.oracleBuckets) bucket.vision.oracleBuckets = {};
+  if (!bucket.vision.controlWardFirstBuckets) bucket.vision.controlWardFirstBuckets = {};
 }
 
 /**
@@ -365,9 +445,9 @@ export function mergeMatchIntoState(
   }
 
   const hasTimeline = Boolean(timelineJson && Array.isArray(timelineJson?.info?.frames));
-  const { itemsByPid, skillsByPid } = hasTimeline
+  const { itemsByPid, skillsByPid, visionByPid } = hasTimeline
     ? extractTimelineData(timelineJson, legendarySet)
-    : { itemsByPid: new Map(), skillsByPid: new Map() };
+    : { itemsByPid: new Map(), skillsByPid: new Map(), visionByPid: new Map() };
 
   for (const p of junglers) {
     const championId = Number(p?.championId || 0);
@@ -452,6 +532,31 @@ export function mergeMatchIntoState(
     const baronTd = Number(ch.baronTakedowns || 0);
     bucket.sums.dragons += dragonTd;
     bucket.sums.objectives += dragonTd + heraldTd + baronTd;
+
+    // 0d. Vision stats: match-level Control Wards (100% of games) + timeline-level first purchase timings
+    const cwBought = Number(p?.visionWardsBoughtInGame ?? 0);
+    if (Number.isFinite(cwBought) && cwBought >= 0) {
+      bucket.vision.matchGames += 1;
+      bucket.vision.controlWardsBoughtSum += cwBought;
+      if (cwBought > 0) bucket.vision.controlWardMatchGames += 1;
+    }
+    if (hasTimeline) {
+      bucket.vision.timelineGames += 1;
+      const v = visionByPid.get(pid);
+      if (v && v.firstOracleSec != null) {
+        bucket.vision.oracleBuyGames += 1;
+        bucket.vision.oracleSecSum += v.firstOracleSec;
+        const bin = bin30Sec(v.firstOracleSec);
+        bucket.vision.oracleBuckets[bin] = (bucket.vision.oracleBuckets[bin] || 0) + 1;
+      }
+      if (v && v.firstControlWardSec != null) {
+        bucket.vision.controlWardFirstGames += 1;
+        bucket.vision.controlWardFirstSecSum += v.firstControlWardSec;
+        const bin = bin30Sec(v.firstControlWardSec);
+        bucket.vision.controlWardFirstBuckets[bin] =
+          (bucket.vision.controlWardFirstBuckets[bin] || 0) + 1;
+      }
+    }
 
     // 1. Runes
     const runes = extractParticipantRunes(p);
@@ -740,6 +845,27 @@ function compileBenchmarks(bucket) {
   };
 }
 
+function compileVisionStats(bucket) {
+  const v = bucket.vision;
+  if (!v || (!v.matchGames && !v.timelineGames)) return null;
+  return {
+    oracleBuyRate: v.timelineGames > 0 ? round1((v.oracleBuyGames / v.timelineGames) * 100) : null,
+    oracleMedianSeconds: medianFromHistogram(v.oracleBuckets),
+    oracleAvgSeconds: v.oracleBuyGames > 0 ? Math.round(v.oracleSecSum / v.oracleBuyGames) : null,
+    controlWardBuyRate:
+      v.matchGames > 0 ? round1((v.controlWardMatchGames / v.matchGames) * 100) : null,
+    controlWardAvgPerGame:
+      v.matchGames > 0 ? round2(v.controlWardsBoughtSum / v.matchGames) : null,
+    controlWardMedianSeconds: medianFromHistogram(v.controlWardFirstBuckets),
+    controlWardAvgFirstSeconds:
+      v.controlWardFirstGames > 0
+        ? Math.round(v.controlWardFirstSecSum / v.controlWardFirstGames)
+        : null,
+    sampleMatchGames: v.matchGames || 0,
+    sampleTimelineGames: v.timelineGames || 0,
+  };
+}
+
 /**
  * Compiles internal EUW1 Jungle state into the exact `MetaFeedEnvelope` JSON format consumed by Aegis Overlay.
  */
@@ -834,6 +960,7 @@ export function compileMetaFeed(state, ddragonVersion) {
       junglePets,
       bootsStats,
       benchmarks: compileBenchmarks(b),
+      visionStats: compileVisionStats(b),
       bestMatchups,
       worstMatchups,
     };

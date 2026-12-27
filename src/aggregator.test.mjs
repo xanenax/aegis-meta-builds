@@ -406,3 +406,57 @@ test("computes summoner spells, jungle pets, boots stats, benchmarks, and jungle
   assert.equal(lee.worstMatchups[0].enemyChampionId, 11);
   assert.equal(lee.worstMatchups[0].winrate, 0);
 });
+
+test("tracks Oracle Lens (3364) & Control Ward (2055) purchase timings, ITEM_UNDO, and median histogram", () => {
+  const m1 = makeMatch("EUW1_VIS_1", "16.24.1", true);
+  m1.info.participants[0].visionWardsBoughtInGame = 3;
+  const tl1 = makeTimeline([3153, 3124, 6672]);
+  tl1.info.frames[0].events.push(
+    // Accidental Oracle Lens click -> undone!
+    { type: "ITEM_PURCHASED", participantId: 1, itemId: 3364, timestamp: 15000 },
+    { type: "ITEM_UNDO", participantId: 1, beforeId: 3364, afterId: 3340, timestamp: 17000 },
+    // Real Oracle Lens swap at 3:30 (210s)
+    { type: "ITEM_PURCHASED", participantId: 1, itemId: 3364, timestamp: 210_000 },
+    // Control Ward at 4:00 (240s)
+    { type: "ITEM_PURCHASED", participantId: 1, itemId: 2055, timestamp: 240_000 },
+    { type: "ITEM_PURCHASED", participantId: 1, itemId: 2055, timestamp: 520_000 }
+  );
+
+  const m2 = makeMatch("EUW1_VIS_2", "16.24.1", false);
+  m2.info.participants[0].visionWardsBoughtInGame = 1;
+  const tl2 = makeTimeline([3153, 3124, 6672]);
+  tl2.info.frames[0].events.push(
+    { type: "ITEM_PURCHASED", participantId: 1, itemId: 3364, timestamp: 270_000 },
+    { type: "ITEM_PURCHASED", participantId: 1, itemId: 2055, timestamp: 300_000 }
+  );
+
+  // Match-only fast pass (no timeline) contributes match-level Control Ward stats
+  const m3 = makeMatch("EUW1_VIS_3", "16.24.1", true);
+  m3.info.participants[0].visionWardsBoughtInGame = 2;
+
+  let state = createEmptyState("16.24");
+  state = mergeMatchIntoState(state, m1, tl1, "16.24", LEGENDARY);
+  state = mergeMatchIntoState(state, m2, tl2, "16.24", LEGENDARY);
+  state = mergeMatchIntoState(state, m3, null, "16.24", LEGENDARY);
+
+  // Verify extraction ignored undone Oracle purchase
+  const ext = extractTimelineData(tl1, LEGENDARY);
+  assert.equal(ext.visionByPid.get(1).firstOracleSec, 210);
+  assert.equal(ext.visionByPid.get(1).firstControlWardSec, 240);
+  assert.equal(ext.visionByPid.get(1).controlWardBuys, 2);
+
+  // Prune keeps bucket.vision intact
+  pruneStateForStorage(state);
+  const feed = compileMetaFeed(state, "16.24.1");
+  const vs = feed.builds["11:JUNGLE"].visionStats;
+  assert.ok(vs, "visionStats should be emitted");
+  assert.equal(vs.sampleMatchGames, 3);
+  assert.equal(vs.sampleTimelineGames, 2);
+  assert.equal(vs.oracleBuyRate, 100);
+  assert.equal(vs.oracleMedianSeconds, 210); // weighted median of [210, 270]
+  assert.equal(vs.oracleAvgSeconds, 240);
+  assert.equal(vs.controlWardBuyRate, 100);
+  assert.equal(vs.controlWardAvgPerGame, 2);
+  assert.equal(vs.controlWardMedianSeconds, 240);
+  assert.equal(vs.controlWardAvgFirstSeconds, 270);
+});
